@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-const FLAGSHIP_REPO: &str = "https://github.com/loukiz123-maker/KadrixStudio.git";
+const STUDIO_REPO: &str = "https://github.com/loukiz123-maker/NexoraStudio.git";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AppEntry {
@@ -32,7 +32,7 @@ impl Default for Settings {
         Self {
             auto_check_seconds: 15,
             native_cpu: true,
-            apps: vec![AppEntry { name: "KadrixStudio".into(), repo: FLAGSHIP_REPO.into(), binary: "kadrix-studio".into() }],
+            apps: vec![AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() }],
         }
     }
 }
@@ -68,12 +68,13 @@ impl AppPaths {
         for dir in [&self.apps, &self.bin, &self.projects, &self.config, &self.logs] { let _ = fs::create_dir_all(dir); }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let legacy_studio = home.join("KadrixStudio");
-        self.migrate_directory(&legacy_studio, &self.apps.join("KadrixStudio"));
+        self.migrate_directory(&legacy_studio, &self.apps.join("NexoraStudio"));
         let old_apps = home.join("NexoraApps");
         if let Ok(entries) = fs::read_dir(&old_apps) {
             for entry in entries.flatten() {
                 if entry.path().is_dir() {
-                    let name = entry.file_name().to_string_lossy().replace("KadrixStudio-Pro", "KadrixStudio");
+                    let old_name = entry.file_name().to_string_lossy().into_owned();
+                    let name = if old_name == "KadrixStudio" || old_name == "KadrixStudio-Pro" { "NexoraStudio".to_string() } else { old_name };
                     self.migrate_directory(&entry.path(), &self.apps.join(name));
                 }
             }
@@ -93,11 +94,23 @@ impl AppPaths {
         let target = self.apps.join(safe_folder(&entry.name));
         if target.join(".git").exists() { return target; }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let legacy = if entry.repo.contains("KadrixStudio") { home.join("KadrixStudio") } else { home.join("NexoraApps").join(safe_folder(&entry.name)) };
+        let legacy = if entry.name == "NexoraStudio" || entry.repo.contains("KadrixStudio") { home.join("KadrixStudio") } else { home.join("NexoraApps").join(safe_folder(&entry.name)) };
         if legacy.join(".git").exists() { legacy } else { target }
     }
     fn project(&self, entry: &AppEntry) -> PathBuf { self.projects.join(safe_folder(&entry.name)) }
     fn binary(&self, entry: &AppEntry) -> PathBuf { self.bin.join(&entry.binary) }
+    fn launch_binary(&self, entry: &AppEntry) -> PathBuf {
+        let preferred = self.binary(entry);
+        if preferred.is_file() || entry.name != "NexoraStudio" { return preferred; }
+        let alias = self.bin.join("kadrix-studio");
+        if alias.is_file() { return alias; }
+        let source = self.app(entry);
+        for name in ["nexora-studio", "kadrix-studio"] {
+            let candidate = source.join("target/release").join(name);
+            if candidate.is_file() { return candidate; }
+        }
+        preferred
+    }
 }
 
 enum Job {
@@ -144,7 +157,11 @@ fn load_settings(paths: &AppPaths) -> Settings {
         else if let Ok(old) = serde_json::from_str::<LegacySettings>(&data) { if let Some(apps) = old.apps { settings.apps = apps; } }
     }
     for app in &mut settings.apps {
-        if app.name == "KadrixStudio-Pro" && app.repo.contains("KadrixStudio") { app.name = "KadrixStudio".into(); }
+        if (app.name == "KadrixStudio-Pro" || app.name == "KadrixStudio" || app.name == "NexoraStudio") && app.repo.contains("KadrixStudio") {
+            app.name = "NexoraStudio".into();
+            app.repo = STUDIO_REPO.into();
+            app.binary = "nexora-studio".into();
+        }
     }
     settings
 }
@@ -249,10 +266,18 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
     if native { command.env("RUSTFLAGS", "-C target-cpu=native"); }
     match stream_command(command, &app.name, paths, events, "Выполняется cargo build --release") {
         Ok(()) => {
-            let built = source.join("target/release").join(&app.binary);
+            let release = source.join("target/release");
+            let mut names = vec![app.binary.as_str()];
+            if app.name == "NexoraStudio" { names.extend(["nexora-studio", "kadrix-studio"]); }
+            let built = names.into_iter().map(|name| release.join(name)).find(|candidate| candidate.is_file());
+            let Some(built) = built else {
+                send_log(events, paths, &app.name, "В release-сборке не найден nexora-studio или kadrix-studio".into());
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка готова, но исполняемый файл не найден".into()));
+                return;
+            };
             match fs::copy(&built, paths.binary(app)) {
                 Ok(_) => { create_shortcut(app, paths); let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into())); }
-                Err(e) => { send_log(events, paths, &app.name, format!("Не удалось скопировать исполняемый файл {}: {e}", built.display())); let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка готова, но исполняемый файл не найден".into())); }
+                Err(e) => { send_log(events, paths, &app.name, format!("Не удалось скопировать исполняемый файл {}: {e}", built.display())); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось установить исполняемый файл в каталог Bin".into())); }
             }
         }
         Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Ошибка сборки. Подробности находятся в журнале".into())); }
@@ -290,7 +315,7 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             match result { Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Программа удалена из Nexora".into())); }, Err(e) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Не удалось удалить программу: {e}"))); } }
         }
         Job::Launch(app) => {
-            let binary = paths.binary(&app);
+            let binary = paths.launch_binary(&app);
             let project = paths.project(&app);
             let _ = fs::create_dir_all(&project);
             match Command::new(&binary).current_dir(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
@@ -323,6 +348,7 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
 
 fn color_for(name: &str) -> egui::Color32 {
     match name {
+        "NexoraStudio" => egui::Color32::from_rgb(112, 79, 214),
         "KadrixPhoto" => egui::Color32::from_rgb(74, 123, 230),
         "KadrixSound" => egui::Color32::from_rgb(26, 166, 151),
         "KadrixRec" => egui::Color32::from_rgb(224, 83, 76),
@@ -337,7 +363,7 @@ fn color_for(name: &str) -> egui::Color32 {
 }
 fn description(name: &str) -> &'static str {
     match name {
-        "KadrixStudio" => "Творческая студия и рабочее пространство",
+        "NexoraStudio" => "Монтаж видео и творческая студия",
         "KadrixPhoto" => "Обработка изображений и фотокаталог",
         "KadrixSound" => "Запись и редактирование звука",
         "KadrixRec" => "Запись экрана и захват видео",
@@ -358,6 +384,7 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
     let center = rect.center();
     let white = egui::Color32::from_rgb(247, 249, 255);
     let variant = match name {
+        "NexoraStudio" => 6,
         "KadrixPhoto" => 0,
         "KadrixSound" => 1,
         "KadrixRec" => 2,
@@ -392,13 +419,21 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
             ui.painter().rect_stroke(rect.shrink(13.0), 4.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
             for y in [center.y - 9.0, center.y, center.y + 9.0] { ui.painter().line_segment([egui::pos2(rect.left() + 20.0, y), egui::pos2(rect.right() - 20.0, y)], egui::Stroke::new(2.0, white)); }
         }
-        _ => {
+        5 => {
             let points: Vec<egui::Pos2> = (0..10).map(|i| {
                 let angle = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
                 let radius = if i % 2 == 0 { 21.0 } else { 9.0 };
                 egui::pos2(center.x + angle.cos() * radius, center.y + angle.sin() * radius)
             }).collect();
             ui.painter().add(egui::Shape::convex_polygon(points, white, egui::Stroke::NONE));
+        }
+        _ => {
+            ui.painter().rect_stroke(rect.shrink(12.0), 5.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
+            for y in [rect.top() + 17.0, rect.bottom() - 17.0] {
+                ui.painter().circle_filled(egui::pos2(rect.left() + 17.0, y), 2.3, white);
+                ui.painter().circle_filled(egui::pos2(rect.right() - 17.0, y), 2.3, white);
+            }
+            ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 5.0, center.y - 9.0), egui::pos2(center.x + 9.0, center.y), egui::pos2(center.x - 5.0, center.y + 9.0)], white, egui::Stroke::NONE));
         }
     }
 }
