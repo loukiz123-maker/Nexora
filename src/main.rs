@@ -269,7 +269,7 @@ fn stream_command(mut command: Command, app: &str, paths: &AppPaths, events: &Se
     for chunk in rx {
         chunks += 1;
         for line in chunk.lines() { send_log(events, paths, app, line.to_string()); }
-        let fraction = (0.18 + chunks as f32 / (chunks as f32 + 16.0) * 0.72).min(0.9);
+        let fraction: f32 = (0.18_f32 + chunks as f32 / (chunks as f32 + 16.0_f32) * 0.72_f32).min(0.9_f32);
         let _ = events.send(Event::Progress(app.to_string(), fraction, label.to_string()));
     }
     let status = child.wait().map_err(|e| format!("Не удалось дождаться завершения процесса: {e}"))?;
@@ -1181,7 +1181,7 @@ impl eframe::App for Nexora {
                     if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки").clicked() { self.page = 6; }
                     let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update)).cloned().collect::<Vec<_>>();
                     let updates = pending_updates.len();
-                    if ui.button(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77)).clicked() {
+                    if ui.add(egui::Button::new(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
                         for app in pending_updates {
                             let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
                             let _ = self.jobs.send(Job::Update(app));
@@ -1190,7 +1190,7 @@ impl eframe::App for Nexora {
                     ui.label(egui::RichText::new(format!("{} {} сек", egui_phosphor::regular::ARROW_CLOCKWISE, self.settings.auto_check_seconds)).small().color(egui::Color32::from_rgb(126, 190, 157)));
                     ui.button(egui::RichText::new(format!("{} {updates}", egui_phosphor::regular::BELL)).size(14.0)).on_hover_text(format!("Доступно обновлений: {updates}"));
                     if self.self_update {
-                        if ui.button(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38)).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
+                        if ui.add(egui::Button::new(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38))).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
                     } else if ui.button(format!("{} Проверить Nexora", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
                 });
             });
