@@ -630,6 +630,26 @@ fn copy_executable(source: &Path, target: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+fn same_executable_path(left: &Path, right: &Path) -> bool {
+    left == right || matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(a), Ok(b)) if a == b)
+}
+fn replace_executable(source: &Path, target: &Path) -> Result<(), String> {
+    if same_executable_path(source, target) { return Ok(()); }
+    let parent = target.parent().ok_or_else(|| format!("Не удалось определить папку файла {}", target.display()))?;
+    fs::create_dir_all(parent).map_err(|error| format!("Не удалось создать папку {}: {error}", parent.display()))?;
+    let name = target.file_name().and_then(|name| name.to_str()).unwrap_or("nexora");
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temporary = parent.join(format!(".{name}.update-{}-{nonce}.tmp", std::process::id()));
+    if let Err(error) = copy_executable(source, &temporary) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Не удалось подготовить обновлённый файл: {error}"));
+    }
+    if let Err(error) = fs::rename(&temporary, target) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("Не удалось заменить {}: {error}", target.display()));
+    }
+    Ok(())
+}
 fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>, shutdown: &AtomicBool) {
     if shutdown.load(Ordering::Acquire) { return; }
     let source = paths.app(app);
@@ -827,12 +847,27 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
                     command.args(["build", "--release"]).current_dir(&root);
                     stream_command(command, "Nexora", paths, events, "Сборка Nexora…", shutdown)?;
                     if shutdown.load(Ordering::Acquire) { return Err("Обновление отменено при закрытии Nexora".into()); }
-                    let executable = root.join("target/release/nexora");
-                    Command::new(executable).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+                    let built_executable = root.join("target/release/nexora");
+                    if !is_executable_file(&built_executable) { return Err("После сборки не найден исполняемый файл Nexora".into()); }
+                    let current_executable = std::env::current_exe().map_err(|error| format!("Не удалось определить запущенный файл: {error}"))?;
+                    if let Some(home) = dirs::home_dir() {
+                        let installed_executable = home.join(".local/bin/nexora");
+                        if installed_executable.exists() { replace_executable(&built_executable, &installed_executable)?; }
+                    }
+                    replace_executable(&built_executable, &current_executable)?;
+                    Command::new(&current_executable).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
                     std::process::exit(0);
                 })();
-                let _ = events.send(Event::SelfUpdateCompleted(matches!(result, Ok(()))));
-            } else { let _ = events.send(Event::SelfUpdateCompleted(false)); }
+                if let Err(error) = result {
+                    send_log(events, paths, "Nexora", format!("Обновление не выполнено: {error}"));
+                    let notice = if error == "Nexora уже актуальна" { error } else { format!("Не удалось обновить Nexora: {error}") };
+                    let _ = events.send(Event::Notice(notice));
+                    let _ = events.send(Event::SelfUpdateCompleted(false));
+                }
+            } else {
+                let _ = events.send(Event::Notice("Не удалось найти исходный Git-репозиторий Nexora для обновления".into()));
+                let _ = events.send(Event::SelfUpdateCompleted(false));
+            }
         }
     }
 }
@@ -1573,7 +1608,8 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_folder;
+    use super::{is_executable_file, replace_executable, safe_folder};
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
     #[test]
     fn folder_names_support_russian_text() {
@@ -1593,5 +1629,24 @@ mod tests {
     fn ascii_folder_names_remain_unchanged() {
         assert_eq!(safe_folder("NexoraStudio"), "NexoraStudio");
         assert_eq!(safe_folder("Nexora-Studio_2"), "Nexora-Studio_2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_update_replaces_binary_without_truncating_the_source() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("nexora-self-update-test-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("built-nexora");
+        let target = directory.join("installed-nexora");
+        fs::write(&source, b"new binary").unwrap();
+        fs::write(&target, b"old binary").unwrap();
+
+        replace_executable(&source, &target).unwrap();
+
+        assert_eq!(fs::read(&source).unwrap(), b"new binary");
+        assert_eq!(fs::read(&target).unwrap(), b"new binary");
+        assert!(is_executable_file(&target));
+        fs::remove_dir_all(directory).unwrap();
     }
 }
