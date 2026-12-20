@@ -12,6 +12,7 @@ use std::{
 };
 
 const STUDIO_REPO: &str = "https://github.com/loukiz123-maker/NexoraStudio.git";
+const STUDIO_FALLBACK_REPO: &str = "https://github.com/loukiz123-maker/KadrixStudio.git";
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AppEntry {
@@ -32,7 +33,16 @@ impl Default for Settings {
         Self {
             auto_check_seconds: 15,
             native_cpu: true,
-            apps: vec![AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() }],
+            apps: vec![
+                AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() },
+                AppEntry { name: "NexoraRec".into(), repo: "https://github.com/loukiz123-maker/NexoraRec.git".into(), binary: "nexora-rec".into() },
+                AppEntry { name: "NexoraFX".into(), repo: "https://github.com/loukiz123-maker/NexoraFX.git".into(), binary: "nexora-fx".into() },
+                AppEntry { name: "NexoraPlay".into(), repo: "https://github.com/loukiz123-maker/NexoraPlay.git".into(), binary: "nexora-play".into() },
+                AppEntry { name: "NexoraMusic".into(), repo: "https://github.com/loukiz123-maker/NexoraMusic.git".into(), binary: "nexora-music".into() },
+                AppEntry { name: "NexoraShot".into(), repo: "https://github.com/loukiz123-maker/NexoraShot.git".into(), binary: "nexora-shot".into() },
+                AppEntry { name: "NexoraGrab".into(), repo: "https://github.com/loukiz123-maker/NexoraGrab.git".into(), binary: "nexora-grab".into() },
+                AppEntry { name: "NexoraConvert".into(), repo: "https://github.com/loukiz123-maker/NexoraConvert.git".into(), binary: "nexora-convert".into() },
+            ],
         }
     }
 }
@@ -67,8 +77,9 @@ impl AppPaths {
     fn ensure(&self) {
         for dir in [&self.apps, &self.bin, &self.projects, &self.config, &self.logs] { let _ = fs::create_dir_all(dir); }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let legacy_studio = home.join("KadrixStudio");
-        self.migrate_directory(&legacy_studio, &self.apps.join("NexoraStudio"));
+        let studio_target = self.apps.join("NexoraStudio");
+        self.migrate_directory(&home.join("KadrixStudio"), &studio_target);
+        self.migrate_directory(&home.join("NexoraStudio"), &studio_target);
         let old_apps = home.join("NexoraApps");
         if let Ok(entries) = fs::read_dir(&old_apps) {
             for entry in entries.flatten() {
@@ -94,8 +105,15 @@ impl AppPaths {
         let target = self.apps.join(safe_folder(&entry.name));
         if target.join(".git").exists() { return target; }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let legacy = if entry.name == "NexoraStudio" || entry.repo.contains("KadrixStudio") { home.join("KadrixStudio") } else { home.join("NexoraApps").join(safe_folder(&entry.name)) };
-        if legacy.join(".git").exists() { legacy } else { target }
+        if entry.name == "NexoraStudio" {
+            for legacy in [home.join("NexoraStudio"), home.join("KadrixStudio")] {
+                if legacy.join(".git").exists() { return legacy; }
+            }
+        } else {
+            let legacy = home.join("NexoraApps").join(safe_folder(&entry.name));
+            if legacy.join(".git").exists() { return legacy; }
+        }
+        target
     }
     fn project(&self, entry: &AppEntry) -> PathBuf { self.projects.join(safe_folder(&entry.name)) }
     fn binary(&self, entry: &AppEntry) -> PathBuf { self.bin.join(&entry.binary) }
@@ -163,6 +181,11 @@ fn load_settings(paths: &AppPaths) -> Settings {
             app.binary = "nexora-studio".into();
         }
     }
+    for built_in in Settings::default().apps {
+        if !settings.apps.iter().any(|app| app.repo == built_in.repo || app.name == built_in.name) {
+            settings.apps.push(built_in);
+        }
+    }
     settings
 }
 fn save_settings(settings: &Settings, paths: &AppPaths) {
@@ -180,6 +203,32 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, S
     let output = cmd.output().map_err(|e| format!("Не удалось запустить процесс: {e}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if output.status.success() { Ok(text) } else { Err(text) }
+}
+fn fetch_all_branches(path: &Path) -> Result<(), String> {
+    run_cmd("git", &["fetch", "--all", "--prune"], Some(path))?;
+    run_cmd("git", &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"], Some(path))?;
+    Ok(())
+}
+fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
+    let refs = run_cmd("git", &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/origin/"], Some(path))?;
+    for remote_ref in refs.lines().map(str::trim).filter(|name| !name.is_empty() && *name != "origin/HEAD") {
+        let tree_path = format!("{remote_ref}:Cargo.toml");
+        let has_manifest = Command::new("git").arg("cat-file").arg("-e").arg(&tree_path).current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        if has_manifest {
+            let revision = run_cmd("git", &["rev-parse", remote_ref], Some(path))?;
+            return Ok((remote_ref.to_string(), revision.trim().to_string()));
+        }
+    }
+    Err("В удалённых ветках origin не найден Cargo.toml".into())
+}
+fn checkout_latest_cargo_branch(path: &Path) -> Result<(String, String), String> {
+    fetch_all_branches(path)?;
+    let (remote_ref, revision) = latest_remote_cargo_branch(path)?;
+    let dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], Some(path))?;
+    if !dirty.trim().is_empty() { return Err("Есть локальные изменения; переключение ветки отменено".into()); }
+    let local_branch = remote_ref.strip_prefix("origin/").unwrap_or(remote_ref.as_str());
+    run_cmd("git", &["checkout", "-B", local_branch, remote_ref.as_str()], Some(path))?;
+    Ok((remote_ref, revision))
 }
 fn send_log(events: &Sender<Event>, paths: &AppPaths, app: &str, line: String) {
     let log = paths.logs.join(safe_folder(app)).join("build.log");
@@ -225,20 +274,17 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>) {
         let installed = path.join(".git").exists() || paths.binary(app).is_file();
         let mut state = AppState { installed, ..Default::default() };
         if path.join(".git").exists() {
-            let _ = Command::new("git").args(["fetch", "--quiet"]).current_dir(&path).stdout(Stdio::null()).stderr(Stdio::null()).status();
             let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
-            let remote = run_cmd("git", &["rev-parse", "@{u}"], Some(&path)).ok();
-            state.update = matches!((head, remote), (Some(h), Some(r)) if h.trim() != r.trim());
+            let latest = fetch_all_branches(&path).and_then(|_| latest_remote_cargo_branch(&path).map(|(_, revision)| revision)).ok();
+            state.update = matches!((head, latest), (Some(local), Some(remote)) if local.trim() != remote.trim());
         }
         states.insert(app.name.clone(), state);
     }
     let _ = events.send(Event::Scanned(states));
     if let Some(root) = repo_root() {
-        if run_cmd("git", &["fetch", "--quiet"], Some(&root)).is_ok() {
-            let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
-            let remote = run_cmd("git", &["rev-parse", "@{u}"], Some(&root)).ok();
-            let _ = events.send(Event::SelfUpdate(matches!((head, remote), (Some(h), Some(r)) if h.trim() != r.trim())));
-        }
+        let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
+        let latest = fetch_all_branches(&root).and_then(|_| latest_remote_cargo_branch(&root).map(|(_, revision)| revision)).ok();
+        let _ = events.send(Event::SelfUpdate(matches!((head, latest), (Some(local), Some(remote)) if local.trim() != remote.trim())));
     }
 }
 fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths) {
@@ -290,20 +336,49 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         Job::Install(app) => {
             if !settings.apps.iter().any(|item| item.repo == app.repo) { settings.apps.push(app.clone()); save_settings(settings, paths); }
             let target = paths.app(&app);
+            let target_existed = target.exists();
             if let Some(parent) = target.parent() { let _ = fs::create_dir_all(parent); }
-            let mut cmd = Command::new("git");
-            cmd.arg("clone").arg("--progress").arg(&app.repo).arg(&target);
             let _ = events.send(Event::Progress(app.name.clone(), 0.04, "Загрузка репозитория GitHub".into()));
-            match stream_command(cmd, &app.name, paths, events, "Клонирование исходного кода") {
-                Ok(()) => build_app(&app, paths, settings.native_cpu, events),
-                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось загрузить приложение".into())); }
+            let clone_from = |repository: &str| {
+                let mut command = Command::new("git");
+                command.arg("clone").arg("--progress").arg(repository).arg(&target);
+                stream_command(command, &app.name, paths, events, "Клонирование исходного кода")
+            };
+            let clone_result = match clone_from(&app.repo) {
+                Ok(()) => Ok(()),
+                Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO => {
+                    send_log(events, paths, &app.name, format!("Основной репозиторий недоступен, проверяется прежний адрес: {primary_error}"));
+                    if !target_existed { let _ = fs::remove_dir_all(&target); }
+                    let fallback = clone_from(STUDIO_FALLBACK_REPO);
+                    if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
+                    fallback
+                }
+                Err(error) => Err(error),
+            };
+            let checkout_result = match clone_result {
+                Ok(()) => match checkout_latest_cargo_branch(&target) {
+                    Ok(selected) => Ok(selected),
+                    Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO => {
+                        send_log(events, paths, &app.name, format!("В основном репозитории нет подходящей Cargo-ветки, проверяется прежний адрес: {primary_error}"));
+                        if !target_existed { let _ = fs::remove_dir_all(&target); }
+                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target));
+                        if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
+                        fallback
+                    }
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            match checkout_result {
+                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Выбрана последняя ветка с Cargo.toml: {branch} ({revision})")); build_app(&app, paths, settings.native_cpu, events); }
+                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось загрузить проект или найти ветку с Cargo.toml".into())); }
             }
         }
         Job::Update(app) => {
             let source = paths.app(&app);
-            match run_cmd("git", &["pull", "--ff-only"], Some(&source)) {
-                Ok(output) => { for line in output.lines() { send_log(events, paths, &app.name, line.into()); } build_app(&app, paths, settings.native_cpu, events); }
-                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось обновить исходники".into())); }
+            match checkout_latest_cargo_branch(&source) {
+                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events); }
+                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось переключиться на последнюю ветку".into())); }
             }
         }
         Job::Build(app) => build_app(&app, paths, settings.native_cpu, events),
@@ -329,11 +404,10 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         Job::SelfUpdate => {
             if let Some(root) = repo_root() {
                 let result = (|| -> Result<(), String> {
-                    run_cmd("git", &["fetch", "--quiet"], Some(&root))?;
                     let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
-                    let remote = run_cmd("git", &["rev-parse", "@{u}"], Some(&root))?;
-                    if local.trim() == remote.trim() { return Err("Nexora уже обновлена".into()); }
-                    run_cmd("git", &["pull", "--ff-only"], Some(&root))?;
+                    let (branch, remote) = checkout_latest_cargo_branch(&root)?;
+                    if local.trim() == remote.trim() { return Err("Nexora уже актуальна".into()); }
+                    let _ = events.send(Event::Log("Nexora".into(), format!("Выбрана последняя ветка: {branch}")));
                     let status = Command::new("cargo").args(["build", "--release"]).current_dir(&root).status().map_err(|e| e.to_string())?;
                     if !status.success() { return Err("Сборка Nexora завершилась с ошибкой".into()); }
                     let executable = root.join("target/release/nexora");
@@ -349,12 +423,13 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
 fn color_for(name: &str) -> egui::Color32 {
     match name {
         "NexoraStudio" => egui::Color32::from_rgb(112, 79, 214),
-        "KadrixPhoto" => egui::Color32::from_rgb(74, 123, 230),
-        "KadrixSound" => egui::Color32::from_rgb(26, 166, 151),
-        "KadrixRec" => egui::Color32::from_rgb(224, 83, 76),
-        "KadrixConvert" => egui::Color32::from_rgb(49, 171, 194),
-        "KadrixNotes" => egui::Color32::from_rgb(214, 157, 45),
-        "KadrixFX" => egui::Color32::from_rgb(163, 81, 205),
+        "NexoraRec" => egui::Color32::from_rgb(224, 83, 76),
+        "NexoraFX" => egui::Color32::from_rgb(163, 81, 205),
+        "NexoraPlay" => egui::Color32::from_rgb(49, 171, 194),
+        "NexoraMusic" => egui::Color32::from_rgb(26, 166, 151),
+        "NexoraShot" => egui::Color32::from_rgb(74, 123, 230),
+        "NexoraGrab" => egui::Color32::from_rgb(214, 157, 45),
+        "NexoraConvert" => egui::Color32::from_rgb(239, 115, 63),
         _ => {
             let palette = [egui::Color32::from_rgb(44, 186, 145), egui::Color32::from_rgb(78, 146, 240), egui::Color32::from_rgb(194, 88, 217), egui::Color32::from_rgb(239, 115, 63), egui::Color32::from_rgb(228, 175, 47), egui::Color32::from_rgb(50, 174, 194)];
             palette[name.bytes().fold(0usize, |sum, b| sum + b as usize) % palette.len()]
@@ -363,13 +438,14 @@ fn color_for(name: &str) -> egui::Color32 {
 }
 fn description(name: &str) -> &'static str {
     match name {
-        "NexoraStudio" => "Монтаж видео и творческая студия",
-        "KadrixPhoto" => "Обработка изображений и фотокаталог",
-        "KadrixSound" => "Запись и редактирование звука",
-        "KadrixRec" => "Запись экрана и захват видео",
-        "KadrixConvert" => "Конвертация медиа и документов",
-        "KadrixNotes" => "Заметки, блокноты и списки дел",
-        "KadrixFX" => "Визуальные эффекты и инструменты графики",
+        "NexoraStudio" => "Монтаж видео, цвет и звук",
+        "NexoraRec" => "Запись экрана, игр и стримов в 60 кадров/с",
+        "NexoraFX" => "Улучшение микрофона, баса и звукозапись",
+        "NexoraPlay" => "Сверхбыстрый видеоплеер и медиатека 4K",
+        "NexoraMusic" => "Музыкальный плеер с эквалайзером и усилением баса",
+        "NexoraShot" => "Редактор фото, превью и обложек",
+        "NexoraGrab" => "Загрузка видео и музыки по ссылке в 4K и MP3",
+        "NexoraConvert" => "Конвертер и сжатие видео, аудио и фото",
         _ => "Приложение из каталога Nexora",
     }
 }
@@ -385,12 +461,13 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
     let white = egui::Color32::from_rgb(247, 249, 255);
     let variant = match name {
         "NexoraStudio" => 6,
-        "KadrixPhoto" => 0,
-        "KadrixSound" => 1,
-        "KadrixRec" => 2,
-        "KadrixConvert" => 3,
-        "KadrixNotes" => 4,
-        "KadrixFX" => 5,
+        "NexoraRec" => 2,
+        "NexoraFX" => 5,
+        "NexoraPlay" => 7,
+        "NexoraMusic" => 1,
+        "NexoraShot" => 0,
+        "NexoraGrab" => 3,
+        "NexoraConvert" => 4,
         _ => (name.bytes().fold(0usize, |sum, b| sum + b as usize) % 6) as u8,
     };
     match variant {
@@ -427,6 +504,10 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
             }).collect();
             ui.painter().add(egui::Shape::convex_polygon(points, white, egui::Stroke::NONE));
         }
+        7 => {
+            ui.painter().circle_stroke(center, 20.0, egui::Stroke::new(3.0, white));
+            ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 6.0, center.y - 10.0), egui::pos2(center.x + 11.0, center.y), egui::pos2(center.x - 6.0, center.y + 10.0)], white, egui::Stroke::NONE));
+        }
         _ => {
             ui.painter().rect_stroke(rect.shrink(12.0), 5.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
             for y in [rect.top() + 17.0, rect.bottom() - 17.0] {
@@ -454,7 +535,6 @@ struct Nexora {
     search: String,
     notice: String,
     self_update: bool,
-    last_scan: std::time::Instant,
 }
 impl Nexora {
     fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, paths: AppPaths) -> Self {
@@ -472,7 +552,7 @@ impl Nexora {
         cc.egui_ctx.set_fonts(fonts);
         let _ = jobs.send(Job::Scan);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false, last_scan: std::time::Instant::now() }
+        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false }
     }
     fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
         if let Some(icon) = self.icons.get(&app.name) { return icon.clone(); }
@@ -624,7 +704,6 @@ impl eframe::App for Nexora {
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) { ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("search_apps"))); }
-        if self.last_scan.elapsed() >= Duration::from_secs(self.settings.auto_check_seconds.max(5)) { let _ = self.jobs.send(Job::Scan); self.last_scan = std::time::Instant::now(); }
         ctx.request_repaint_after(Duration::from_millis(300));
         egui::TopBottomPanel::top("artcraft_header").frame(egui::Frame::new().fill(egui::Color32::from_rgb(14, 16, 21)).inner_margin(egui::Margin::symmetric(16, 9))).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
