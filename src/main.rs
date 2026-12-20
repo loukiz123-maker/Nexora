@@ -1009,30 +1009,30 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
     };
     match variant {
         0 => {
-            ui.painter().rect_stroke(rect.shrink(13.0), 7.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
-            ui.painter().circle_stroke(center, 11.0, egui::Stroke::new(3.0, white));
+            ui.painter().rect_stroke(rect.shrink(13.0), 7.0, egui::Stroke::new(3.0_f32, white), egui::StrokeKind::Inside);
+            ui.painter().circle_stroke(center, 11.0, egui::Stroke::new(3.0_f32, white));
             ui.painter().circle_filled(egui::pos2(rect.right() - 18.0, rect.top() + 18.0), 3.0, white);
         }
         1 => {
             for (i, height) in [15.0, 27.0, 19.0, 32.0, 13.0].iter().enumerate() {
                 let x = rect.left() + 15.0 + i as f32 * 8.0;
-                ui.painter().line_segment([egui::pos2(x, center.y - *height / 2.0), egui::pos2(x, center.y + *height / 2.0)], egui::Stroke::new(3.0, white));
+                ui.painter().line_segment([egui::pos2(x, center.y - *height / 2.0), egui::pos2(x, center.y + *height / 2.0)], egui::Stroke::new(3.0_f32, white));
             }
         }
         2 => {
-            ui.painter().circle_stroke(center, 21.0, egui::Stroke::new(4.0, egui::Color32::from_rgb(255, 120, 112)));
-            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0, white));
+            ui.painter().circle_stroke(center, 21.0, egui::Stroke::new(4.0_f32, egui::Color32::from_rgb(255, 120, 112)));
+            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0_f32, white));
             ui.painter().circle_filled(center, 6.0, white);
         }
         3 => {
-            ui.painter().line_segment([egui::pos2(rect.left() + 17.0, center.y - 7.0), egui::pos2(rect.right() - 16.0, center.y - 7.0)], egui::Stroke::new(3.0, white));
-            ui.painter().line_segment([egui::pos2(rect.right() - 16.0, center.y + 7.0), egui::pos2(rect.left() + 17.0, center.y + 7.0)], egui::Stroke::new(3.0, white));
+            ui.painter().line_segment([egui::pos2(rect.left() + 17.0, center.y - 7.0), egui::pos2(rect.right() - 16.0, center.y - 7.0)], egui::Stroke::new(3.0_f32, white));
+            ui.painter().line_segment([egui::pos2(rect.right() - 16.0, center.y + 7.0), egui::pos2(rect.left() + 17.0, center.y + 7.0)], egui::Stroke::new(3.0_f32, white));
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(rect.right() - 16.0, center.y - 13.0), egui::pos2(rect.right() - 8.0, center.y - 7.0), egui::pos2(rect.right() - 16.0, center.y - 1.0)], white, egui::Stroke::NONE));
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(rect.left() + 16.0, center.y + 1.0), egui::pos2(rect.left() + 8.0, center.y + 7.0), egui::pos2(rect.left() + 16.0, center.y + 13.0)], white, egui::Stroke::NONE));
         }
         4 => {
-            ui.painter().rect_stroke(rect.shrink(13.0), 4.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
-            for y in [center.y - 9.0, center.y, center.y + 9.0] { ui.painter().line_segment([egui::pos2(rect.left() + 20.0, y), egui::pos2(rect.right() - 20.0, y)], egui::Stroke::new(2.0, white)); }
+            ui.painter().rect_stroke(rect.shrink(13.0), 4.0, egui::Stroke::new(3.0_f32, white), egui::StrokeKind::Inside);
+            for y in [center.y - 9.0, center.y, center.y + 9.0] { ui.painter().line_segment([egui::pos2(rect.left() + 20.0, y), egui::pos2(rect.right() - 20.0, y)], egui::Stroke::new(2.0_f32, white)); }
         }
         5 => {
             let points: Vec<egui::Pos2> = (0..10).map(|i| {
@@ -1044,30 +1044,30 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
         }
         8 => {
             for (index, x) in [rect.left() + 18.0, center.x, rect.right() - 18.0].iter().enumerate() {
-                ui.painter().line_segment([egui::pos2(*x, rect.top() + 15.0), egui::pos2(*x, rect.bottom() - 15.0)], egui::Stroke::new(3.0, egui::Color32::from_rgb(216, 224, 250)));
+                ui.painter().line_segment([egui::pos2(*x, rect.top() + 15.0), egui::pos2(*x, rect.bottom() - 15.0)], egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(216, 224, 250)));
                 let knob_y = [center.y - 8.0, center.y + 9.0, center.y - 1.0][index];
                 ui.painter().circle_filled(egui::pos2(*x, knob_y), 5.0, egui::Color32::from_rgb(95, 244, 217));
             }
         }
         9 => {
-            ui.painter().circle_stroke(center, 22.0, egui::Stroke::new(3.0, white));
-            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(206, 255, 249)));
+            ui.painter().circle_stroke(center, 22.0, egui::Stroke::new(3.0_f32, white));
+            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(206, 255, 249)));
             ui.painter().circle_filled(center, 4.0, white);
-            ui.painter().line_segment([egui::pos2(center.x + 4.0, center.y + 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0)], egui::Stroke::new(2.0, white));
+            ui.painter().line_segment([egui::pos2(center.x + 4.0, center.y + 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0)], egui::Stroke::new(2.0_f32, white));
         }
         10 => {
             let rocket = vec![egui::pos2(center.x, rect.top() + 8.0), egui::pos2(center.x + 10.0, center.y + 8.0), egui::pos2(center.x + 6.0, center.y + 14.0), egui::pos2(center.x - 6.0, center.y + 14.0), egui::pos2(center.x - 10.0, center.y + 8.0)];
             ui.painter().add(egui::Shape::convex_polygon(rocket, white, egui::Stroke::NONE));
             ui.painter().circle_filled(egui::pos2(center.x, center.y - 4.0), 3.0, color);
-            ui.painter().line_segment([egui::pos2(center.x, center.y + 15.0), egui::pos2(center.x, rect.bottom() - 10.0)], egui::Stroke::new(3.0, white));
+            ui.painter().line_segment([egui::pos2(center.x, center.y + 15.0), egui::pos2(center.x, rect.bottom() - 10.0)], egui::Stroke::new(3.0_f32, white));
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 8.0, rect.bottom() - 17.0), egui::pos2(center.x, rect.bottom() - 8.0), egui::pos2(center.x + 8.0, rect.bottom() - 17.0)], white, egui::Stroke::NONE));
         }
         7 => {
-            ui.painter().circle_stroke(center, 20.0, egui::Stroke::new(3.0, white));
+            ui.painter().circle_stroke(center, 20.0, egui::Stroke::new(3.0_f32, white));
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 6.0, center.y - 10.0), egui::pos2(center.x + 11.0, center.y), egui::pos2(center.x - 6.0, center.y + 10.0)], white, egui::Stroke::NONE));
         }
         6 => {
-            ui.painter().rect_stroke(rect.shrink(12.0), 5.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect.shrink(12.0), 5.0, egui::Stroke::new(3.0_f32, white), egui::StrokeKind::Inside);
             for y in [rect.top() + 17.0, rect.bottom() - 17.0] {
                 ui.painter().circle_filled(egui::pos2(rect.left() + 17.0, y), 2.3, white);
                 ui.painter().circle_filled(egui::pos2(rect.right() - 17.0, y), 2.3, white);
@@ -1172,9 +1172,9 @@ fn brand_mark(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(27, 35, 55));
-    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(78, 112, 226)), egui::StrokeKind::Inside);
-    painter.line_segment([egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0), egui::pos2(rect.left() + 13.0, rect.top() + 7.0)], egui::Stroke::new(2.7, egui::Color32::from_rgb(110, 203, 255)));
-    painter.line_segment([egui::pos2(rect.left() + 13.0, rect.top() + 7.0), egui::pos2(rect.left() + 18.0, rect.bottom() - 7.0)], egui::Stroke::new(2.7, egui::Color32::from_rgb(150, 120, 255)));
+    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(78, 112, 226)), egui::StrokeKind::Inside);
+    painter.line_segment([egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0), egui::pos2(rect.left() + 13.0, rect.top() + 7.0)], egui::Stroke::new(2.7_f32, egui::Color32::from_rgb(110, 203, 255)));
+    painter.line_segment([egui::pos2(rect.left() + 13.0, rect.top() + 7.0), egui::pos2(rect.left() + 18.0, rect.bottom() - 7.0)], egui::Stroke::new(2.7_f32, egui::Color32::from_rgb(150, 120, 255)));
     painter.circle_filled(egui::pos2(rect.right() - 6.0, rect.top() + 6.0), 2.0, egui::Color32::from_rgb(111, 242, 208));
 }
 
@@ -1316,7 +1316,7 @@ impl Nexora {
         let state = self.states.get(&app.name).cloned().unwrap_or_default();
         let source_exists = self.paths.app(&app).join(".git").exists();
         let texture = self.load_icon(ui.ctx(), &app);
-        let card_response = egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
+        let card_response = egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_min_height(174.0);
             ui.set_min_width(245.0);
             ui.horizontal(|ui| {
@@ -1370,7 +1370,7 @@ impl Nexora {
             } else {
                 ("Установить", egui::Color32::from_rgb(37, 45, 59), Some(Job::Install(app.clone())))
             };
-            let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 63, 77))));
+            let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 63, 77))));
             if response.clicked() {
                 if let Some(job) = job {
                     let is_build_job = matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_));
@@ -1382,7 +1382,7 @@ impl Nexora {
                 }
             }
         });
-        if card_response.response.hovered() { ui.painter().rect_stroke(card_response.response.rect, 10.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(71, 142, 231)), egui::StrokeKind::Inside); }
+        if card_response.response.hovered() { ui.painter().rect_stroke(card_response.response.rect, 10.0, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(71, 142, 231)), egui::StrokeKind::Inside); }
         ui.add_space(10.0);
     }
     fn app_grid(&mut self, ui: &mut egui::Ui, apps: Vec<AppEntry>) {
@@ -1423,7 +1423,7 @@ impl Nexora {
         let studio = self.settings.apps.iter().find(|app| app.name == "NexoraStudio").cloned();
         let player = self.settings.apps.iter().find(|app| app.name == "NexoraPlay").cloned();
         let title = item.path.file_name().and_then(|name| name.to_str()).unwrap_or("Файл").to_string();
-        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(13.0).show(ui, |ui| {
+        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(13.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let glyph = if item.kind == "Аудиозапись" { egui_phosphor::regular::WAVEFORM } else if item.kind == "Запись экрана" { egui_phosphor::regular::VIDEO_CAMERA } else { egui_phosphor::regular::FOLDER_OPEN };
                 ui.label(egui::RichText::new(glyph).size(24.0).color(egui::Color32::from_rgb(107, 174, 247)));
@@ -1495,7 +1495,7 @@ impl Nexora {
         }
         ui.add_space(9.0);
         if !self.system_checked { ui.label(egui::RichText::new("Сбор сведений о системе выполняется в фоне…").small().color(egui::Color32::GRAY)); }
-        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
+        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
             ui.label(egui::RichText::new(format!("Процессор: {}", self.system_info.cpu)).strong());
             ui.label(format!("Графика: {}", self.system_info.gpu));
             ui.add_space(4.0);
@@ -1532,7 +1532,7 @@ impl Nexora {
         ui.add_space(12.0);
         let entries = [("Apps", &self.paths.apps, "Исходный код установленных приложений"), ("Bin", &self.paths.bin, "Быстрые исполняемые файлы релизных сборок"), ("Projects", &self.paths.projects, "Проекты пользователя для приложений Nexora"), ("Media", &self.paths.media, "Записи экрана и звука"), ("Config", &self.paths.config, "Реестр приложений и настройки Nexora"), ("Logs", &self.paths.logs, "Журналы сборок и обновлений")];
         for (name, path, explanation) in entries {
-            egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(9.0).inner_margin(14.0).show(ui, |ui| {
+            egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(43, 49, 63))).corner_radius(9.0).inner_margin(14.0).show(ui, |ui| {
                 ui.horizontal(|ui| { ui.label(egui::RichText::new(egui_phosphor::regular::FOLDER_OPEN).size(21.0).color(egui::Color32::from_rgb(91, 160, 230))); ui.vertical(|ui| { ui.label(egui::RichText::new(name).strong()); ui.label(egui::RichText::new(explanation).small().color(egui::Color32::GRAY)); ui.label(egui::RichText::new(path.display().to_string()).small().monospace().color(egui::Color32::from_rgb(109, 183, 202))); }); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Открыть").clicked() { let _ = self.jobs.try_send(Job::OpenPath(path.to_path_buf())); } }); });
             });
             ui.add_space(8.0);
