@@ -77,13 +77,19 @@ fn official_source_url(app: &AppEntry) -> Option<&'static str> {
         "PdfCraft" => Some("https://getartcraft.com/apps/pdfcraft"),
         "GridCraft" => Some("https://getartcraft.com/apps/gridcraft"),
         "DeckCraft" => Some("https://getartcraft.com/apps/deckcraft"),
+        "EasyEffects" => Some("https://github.com/wwmm/easyeffects"),
         _ => None,
     }
 }
 fn official_install_guide(app: &AppEntry) -> Option<&'static str> {
     if flatpak_download(app).is_some() { Some("https://getartcraft.com/linux") }
-    else if flatpak_ref(app).is_some() { Some("https://flathub.org/apps/com.obsproject.Studio") }
-    else { None }
+    else {
+        match flatpak_ref(app) {
+            Some("com.obsproject.Studio") => Some("https://flathub.org/apps/com.obsproject.Studio"),
+            Some("com.github.wwmm.easyeffects") => Some("https://flathub.org/apps/com.github.wwmm.easyeffects"),
+            _ => None,
+        }
+    }
 }
 fn arch_package_url(app: &AppEntry) -> Option<&'static str> {
     match app.name.as_str() {
@@ -108,6 +114,7 @@ fn official_license(app: &AppEntry) -> Option<&'static str> {
         "OBS Studio" => Some("GPL-2.0-only"),
         "VLC" => Some("GPL-2.0-or-later / LGPL-2.1-or-later"),
         "WordCraft" | "PdfCraft" | "GridCraft" | "DeckCraft" => Some("MIT OR Apache-2.0"),
+        "EasyEffects" => Some("GPL-3.0"),
         _ => None,
     }
 }
@@ -126,6 +133,10 @@ struct Settings {
     native_cpu: bool,
     apps: Vec<AppEntry>,
 }
+fn bundled_catalog_apps() -> Vec<AppEntry> {
+    serde_json::from_str(include_str!("../catalog/apps.json"))
+        .expect("catalog/apps.json must contain valid app entries")
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -138,13 +149,7 @@ impl Default for Settings {
                 AppEntry { name: "NexoraMusic".into(), repo: "https://github.com/loukiz123-maker/NexoraMusic.git".into(), binary: "nexora-music".into() },
                 AppEntry { name: "NexoraGrab".into(), repo: "https://github.com/loukiz123-maker/NexoraGrab.git".into(), binary: "nexora-grab".into() },
                 AppEntry { name: "RUSTSTUDIO-IDE".into(), repo: RUSTSTUDIO_REPO.into(), binary: RUSTSTUDIO_BINARY.into() },
-                AppEntry { name: "OBS Studio".into(), repo: "flatpakref://com.obsproject.Studio".into(), binary: "obs".into() },
-                AppEntry { name: "VLC".into(), repo: "system://vlc".into(), binary: "vlc".into() },
-                AppEntry { name: "WordCraft".into(), repo: "flatpak://https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-x86_64.flatpak|333a50c7ddff0d8db76d0c0ef2b9001da1fa2296f3a8e1ed1d27f02c40d613c0".into(), binary: "wordcraft".into() },
-                AppEntry { name: "PdfCraft".into(), repo: "flatpak://https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-x86_64.flatpak|ca9def9327b0ea24760aec2af06dab297b278bc245cad43026eb4b2a476a6475".into(), binary: "pdfcraft".into() },
-                AppEntry { name: "GridCraft".into(), repo: "flatpak://https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.flatpak|6228f93d8452f2d52fa341d05c85747ae16d5997c8328a1dd1d05dbdf028ff8c".into(), binary: "gridcraft".into() },
-                AppEntry { name: "DeckCraft".into(), repo: "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8a1e88e8e963a4545cf7b2c532a1d1acd22912e8297".into(), binary: "deckcraft".into() },
-            ],
+            ].into_iter().chain(bundled_catalog_apps()).collect(),
         }
     }
 }
@@ -2070,6 +2075,7 @@ fn description(name: &str) -> &'static str {
         "PdfCraft" => "Работа с PDF · ранняя alpha; самостоятельный Flatpak",
         "GridCraft" => "Электронные таблицы XLSX · разработка; самостоятельный Flatpak",
         "DeckCraft" => "Презентации PPTX · разработка/alpha; самостоятельный Flatpak",
+        "EasyEffects" => "Эквалайзер и звуковые эффекты для PipeWire · официальный Flatpak",
         _ => "Приложение из каталога Nexora",
     }
 }
@@ -3127,12 +3133,13 @@ mod tests {
     #[test]
     fn requested_catalog_apps_have_official_sources_and_license_metadata() {
         let apps = Settings::default().apps;
-        for name in ["OBS Studio", "VLC", "WordCraft", "PdfCraft", "GridCraft", "DeckCraft"] {
+        for name in ["OBS Studio", "VLC", "WordCraft", "PdfCraft", "GridCraft", "DeckCraft", "EasyEffects"] {
             let app = apps.iter().find(|app| app.name == name).expect("requested app is in the catalog");
             assert!(official_source_url(app).is_some(), "{name} source URL");
             assert!(official_license(app).is_some(), "{name} license");
         }
         assert_eq!(flatpak_ref(apps.iter().find(|app| app.name == "OBS Studio").unwrap()), Some("com.obsproject.Studio"));
+        assert_eq!(flatpak_ref(apps.iter().find(|app| app.name == "EasyEffects").unwrap()), Some("com.github.wwmm.easyeffects"));
         assert_eq!(system_package(apps.iter().find(|app| app.name == "VLC").unwrap()), Some("vlc"));
         for name in ["WordCraft", "PdfCraft", "GridCraft", "DeckCraft"] {
             let app = apps.iter().find(|app| app.name == name).unwrap();

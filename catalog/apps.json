@@ -1,0 +1,37 @@
+[
+  {
+    "name": "OBS Studio",
+    "repo": "flatpakref://com.obsproject.Studio",
+    "binary": "obs"
+  },
+  {
+    "name": "VLC",
+    "repo": "system://vlc",
+    "binary": "vlc"
+  },
+  {
+    "name": "WordCraft",
+    "repo": "flatpak://https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-x86_64.flatpak|333a50c7ddff0d8db76d0c0ef2b9001da1fa2296f3a8e1ed1d27f02c40d613c0",
+    "binary": "wordcraft"
+  },
+  {
+    "name": "PdfCraft",
+    "repo": "flatpak://https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-x86_64.flatpak|ca9def9327b0ea24760aec2af06dab297b278bc245cad43026eb4b2a476a6475",
+    "binary": "pdfcraft"
+  },
+  {
+    "name": "GridCraft",
+    "repo": "flatpak://https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.flatpak|6228f93d8452f2d52fa341d05c85747ae16d5997c8328a1dd1d05dbdf028ff8c",
+    "binary": "gridcraft"
+  },
+  {
+    "name": "DeckCraft",
+    "repo": "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8a1e88e8e963a4545cf7b2c532a1d1acd22912e8297",
+    "binary": "deckcraft"
+  },
+  {
+    "name": "EasyEffects",
+    "repo": "flatpakref://com.github.wwmm.easyeffects",
+    "binary": "easyeffects"
+  }
+]
