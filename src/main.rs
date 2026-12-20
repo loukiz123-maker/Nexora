@@ -71,6 +71,54 @@ struct UpdateCheckUi {
 }
 
 #[derive(Clone, Default)]
+struct SizeMeasure {
+    bytes: Option<u64>,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DependencyStatus {
+    Available,
+    Missing,
+    Unknown,
+}
+
+#[derive(Clone)]
+struct RuntimeDependency {
+    library: String,
+    component: String,
+    purpose: String,
+    status: DependencyStatus,
+    package: Option<String>,
+}
+
+#[derive(Clone)]
+struct SystemPackageInfo {
+    name: String,
+    installed: bool,
+    checked: bool,
+    installed_size: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct DependencyInspection {
+    components: Vec<RuntimeDependency>,
+    packages: Vec<SystemPackageInfo>,
+    note: Option<String>,
+}
+
+#[derive(Clone)]
+struct AppInfo {
+    app: AppEntry,
+    executable: SizeMeasure,
+    installed_files: SizeMeasure,
+    source_files: SizeMeasure,
+    git_metadata: SizeMeasure,
+    build_output: SizeMeasure,
+    dependencies: DependencyInspection,
+}
+
+#[derive(Clone, Default)]
 struct AppState {
     installed: bool,
     update: bool,
@@ -172,6 +220,7 @@ enum Job {
     SaveSettings(Settings),
     CheckUpdates,
     CheckUpdate(AppEntry),
+    InspectApp(AppEntry),
     Install(AppEntry),
     Update(AppEntry),
     Build(AppEntry),
@@ -194,6 +243,7 @@ enum Event {
     UpdateCheckProgress { app: String, completed: usize, total: usize },
     UpdateCheckResult { app: String, update: Option<bool>, error: Option<String> },
     UpdateCheckFinished { timestamp: u64, checked: usize, total: usize, errors: usize },
+    AppInfoReady(AppInfo),
     Log(String, String),
     Progress(String, f32, String),
     Finished(String, bool, String),
@@ -540,6 +590,245 @@ fn app_is_installed(app: &AppEntry, paths: &AppPaths) -> bool {
 fn unix_timestamp() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
+fn unknown_size(reason: impl Into<String>) -> SizeMeasure { SizeMeasure { bytes: None, reason: Some(reason.into()) } }
+fn file_size(path: &Path) -> Result<u64, String> {
+    let metadata = fs::metadata(path).map_err(|error| format!("не удалось прочитать {}: {error}", path.display()))?;
+    if !metadata.is_file() { return Err(format!("{} не является обычным файлом", path.display())); }
+    Ok(metadata.len())
+}
+fn tree_size(path: &Path) -> Result<u64, String> {
+    let root = fs::canonicalize(path).map_err(|error| format!("папка {} недоступна: {error}", path.display()))?;
+    if !fs::metadata(&root).map_err(|error| format!("не удалось прочитать {}: {error}", root.display()))?.is_dir() {
+        return Err(format!("{} не является папкой", root.display()));
+    }
+    let mut pending = vec![root];
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| format!("не удалось прочитать {}: {error}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("не удалось прочитать запись каталога: {error}"))?;
+            let kind = entry.file_type().map_err(|error| format!("не удалось определить тип {}: {error}", entry.path().display()))?;
+            if kind.is_symlink() { return Err(format!("обнаружена символическая ссылка {}; точный размер не вычислялся", entry.path().display())); }
+            if kind.is_dir() { pending.push(entry.path()); }
+            else if kind.is_file() {
+                total = total.checked_add(entry.metadata().map_err(|error| format!("не удалось прочитать {}: {error}", entry.path().display()))?.len())
+                    .ok_or_else(|| "переполнение при подсчёте размера папки".to_string())?;
+            }
+        }
+    }
+    Ok(total)
+}
+fn is_excluded_source_path(path: &Path) -> bool {
+    let ignored_dirs = [".git", "target", "projects", "media", "recordings", "videos", "captures"];
+    if path.components().any(|part| ignored_dirs.iter().any(|ignored| part.as_os_str().to_string_lossy().eq_ignore_ascii_case(ignored))) { return true; }
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["mp4", "mkv", "mov", "webm", "avi", "mpeg", "mpg", "m4v", "wav", "mp3", "flac", "ogg", "opus", "aac", "m4a", "aiff"].contains(&extension.as_str())
+}
+fn source_file_size(path: &Path) -> Result<u64, String> {
+    let root = fs::canonicalize(path).map_err(|error| format!("папка исходников недоступна: {error}"))?;
+    let mut pending = vec![root.clone()];
+    let mut total = 0u64;
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|error| format!("не удалось прочитать исходники {}: {error}", directory.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("не удалось прочитать исходники: {error}"))?;
+            let path = entry.path();
+            let relative = path.strip_prefix(&root).unwrap_or(&path);
+            if is_excluded_source_path(relative) { continue; }
+            let kind = entry.file_type().map_err(|error| format!("не удалось определить тип {}: {error}", path.display()))?;
+            if kind.is_symlink() { return Err(format!("обнаружена символическая ссылка {}; точный размер исходников не вычислялся", path.display())); }
+            if kind.is_dir() { pending.push(path); }
+            else if kind.is_file() {
+                total = total.checked_add(entry.metadata().map_err(|error| format!("не удалось прочитать {}: {error}", path.display()))?.len())
+                    .ok_or_else(|| "переполнение при подсчёте исходников".to_string())?;
+            }
+        }
+    }
+    Ok(total)
+}
+fn installed_files_size(app: &AppEntry, paths: &AppPaths) -> Result<u64, String> {
+    let home = dirs::home_dir().ok_or_else(|| "не удалось определить домашнюю папку".to_string())?;
+    let stem = desktop_stem(app);
+    let desktop_name = format!("{stem}.desktop");
+    let files = [
+        paths.binary(app),
+        paths.launch_binary(app),
+        home.join(".local/bin").join(&app.binary),
+        home.join(".local/share/applications").join(&desktop_name),
+        desktop_user_dir(&home).join(&desktop_name),
+        home.join(".local/share/icons").join(format!("{stem}.png")),
+    ];
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for path in files {
+        match fs::canonicalize(&path) {
+            Ok(canonical) if seen.insert(canonical.clone()) => {
+                total = total.checked_add(file_size(&canonical)?).ok_or_else(|| "переполнение при подсчёте установленных файлов".to_string())?;
+            }
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("не удалось проверить {}: {error}", path.display())),
+        }
+    }
+    if total == 0 { Err("не найдены управляемые установочные файлы".into()) } else { Ok(total) }
+}
+fn package_hint_for_library(library: &str) -> Option<&'static str> {
+    if library.starts_with("libgtk-3") { Some("gtk3") }
+    else if library.starts_with("libgtk-4") { Some("gtk4") }
+    else if library.starts_with("libmpv") { Some("mpv") }
+    else if ["libavcodec", "libavformat", "libavutil", "libavfilter", "libavdevice", "libswscale", "libswresample"].iter().any(|prefix| library.starts_with(prefix)) { Some("ffmpeg") }
+    else if library.starts_with("libgstreamer") || library.starts_with("libgst") { Some("gstreamer") }
+    else if library.starts_with("libpulse") { Some("libpulse") }
+    else if library.starts_with("libasound") { Some("alsa-lib") }
+    else if library.starts_with("libwayland") { Some("wayland") }
+    else if library.starts_with("libX11") { Some("libx11") }
+    else if library.starts_with("libxcb") { Some("libxcb") }
+    else if library.starts_with("libxkbcommon") { Some("libxkbcommon") }
+    else if library.starts_with("libvulkan") { Some("vulkan-icd-loader") }
+    else if library.starts_with("libEGL") || library.starts_with("libGL") { Some("libglvnd") }
+    else if library.starts_with("libfontconfig") { Some("fontconfig") }
+    else if library.starts_with("libfreetype") { Some("freetype2") }
+    else if library.starts_with("libudev") { Some("systemd-libs") }
+    else if library.starts_with("libdbus-1") { Some("dbus") }
+    else if library.starts_with("libdrm") { Some("libdrm") }
+    else if library.starts_with("libgbm") { Some("mesa") }
+    else if library.starts_with("libssl.so") || library.starts_with("libcrypto.so") { Some("openssl") }
+    else if library.starts_with("libz.so") { Some("zlib") }
+    else if library.starts_with("libbz2") { Some("bzip2") }
+    else if library.starts_with("libexpat") { Some("expat") }
+    else if library.starts_with("libuuid") { Some("util-linux-libs") }
+    else if library.starts_with("libffi") { Some("libffi") }
+    else { None }
+}
+fn library_description(library: &str) -> (String, String) {
+    if library.starts_with("libgtk-3") { ("GTK 3".into(), "Графические виджеты и интерфейс".into()) }
+    else if library.starts_with("libgtk-4") { ("GTK 4".into(), "Графические виджеты и интерфейс".into()) }
+    else if library.starts_with("libmpv") { ("libmpv".into(), "Воспроизведение аудио и видео".into()) }
+    else if package_hint_for_library(library) == Some("ffmpeg") { ("FFmpeg".into(), "Обработка, кодирование и декодирование медиа".into()) }
+    else if package_hint_for_library(library) == Some("gstreamer") { ("GStreamer".into(), "Медиа-пайплайны и кодеки".into()) }
+    else if package_hint_for_library(library) == Some("wayland") { ("Wayland".into(), "Графический сеанс Wayland".into()) }
+    else if package_hint_for_library(library) == Some("libx11") || package_hint_for_library(library) == Some("libxcb") { ("X11 / XCB".into(), "Графический сеанс X11".into()) }
+    else if package_hint_for_library(library) == Some("libpulse") { ("PulseAudio API".into(), "Доступ к звуковому серверу".into()) }
+    else if package_hint_for_library(library) == Some("alsa-lib") { ("ALSA".into(), "Низкоуровневый доступ к звуковым устройствам".into()) }
+    else if package_hint_for_library(library) == Some("vulkan-icd-loader") { ("Vulkan".into(), "Графический API Vulkan".into()) }
+    else if package_hint_for_library(library) == Some("libglvnd") { ("OpenGL / EGL".into(), "Графический API и контекст OpenGL".into()) }
+    else { (library.to_string(), "Системная динамическая библиотека".into()) }
+}
+fn package_owner(path: &Path) -> Option<String> {
+    let output = Command::new("pacman").arg("-Qo").arg("--quiet").arg(path).output().ok()?;
+    if !output.status.success() { return None; }
+    String::from_utf8_lossy(&output.stdout).lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_string)
+}
+fn package_info(name: &str) -> SystemPackageInfo {
+    let output = Command::new("pacman").args(["-Qi", name]).output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let installed_size = String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                (key.trim() == "Installed Size").then(|| value.trim().to_string())
+            });
+            SystemPackageInfo { name: name.into(), installed: true, checked: true, installed_size }
+        }
+        Ok(output) => {
+            let diagnostic = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            let definitely_missing = diagnostic.contains("was not found") || diagnostic.contains("not installed");
+            SystemPackageInfo { name: name.into(), installed: false, checked: definitely_missing, installed_size: None }
+        }
+        Err(_) => SystemPackageInfo { name: name.into(), installed: false, checked: false, installed_size: None },
+    }
+}
+fn elf_search_directories(binary: &Path, dynamic_info: &str) -> Vec<PathBuf> {
+    let mut directories = std::env::var_os("LD_LIBRARY_PATH").map(|value| std::env::split_paths(&value).collect::<Vec<_>>()).unwrap_or_default();
+    if let Some(parent) = binary.parent() { directories.push(parent.to_path_buf()); }
+    let origin = binary.parent().unwrap_or_else(|| Path::new(".")).to_string_lossy().into_owned();
+    for line in dynamic_info.lines().filter(|line| line.contains("(RPATH)") || line.contains("(RUNPATH)")) {
+        let Some(start) = line.find('[').map(|index| index + 1) else { continue; };
+        let Some(end) = line[start..].find(']').map(|index| index + start) else { continue; };
+        for raw_path in line[start..end].split(':') {
+            let expanded = raw_path.replace("${ORIGIN}", &origin).replace("$ORIGIN", &origin).replace("${LIB}", "lib").replace("$LIB", "lib");
+            directories.push(PathBuf::from(expanded));
+        }
+    }
+    directories.sort();
+    directories.dedup();
+    directories
+}
+fn inspect_binary_dependencies(binary: &Path) -> DependencyInspection {
+    let output = match Command::new("readelf").args(["--dynamic", "--wide"]).arg(binary).output() {
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return DependencyInspection { note: Some("readelf не смог прочитать исполняемый файл; зависимости не удалось проверить".into()), ..Default::default() },
+        Err(_) => return DependencyInspection { note: Some("Не найден readelf из пакета binutils; список динамических зависимостей не удалось проверить".into()), ..Default::default() },
+    };
+    let mut libraries = String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| {
+        if !line.contains("(NEEDED)") { return None; }
+        let start = line.find('[')? + 1;
+        let end = line[start..].find(']')? + start;
+        Some(line[start..end].to_string())
+    }).collect::<Vec<_>>();
+    libraries.sort();
+    libraries.dedup();
+    if libraries.is_empty() {
+        return DependencyInspection { note: Some("В ELF не найдены прямые динамические зависимости; статические и динамически загружаемые компоненты могут не отображаться".into()), ..Default::default() };
+    }
+    let loader_output = Command::new("ldconfig").arg("-p").output();
+    let (available_libraries, loader_error) = match loader_output {
+        Ok(output) if output.status.success() => {
+            let mut map = HashMap::new();
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Some((left, path)) = line.split_once(" => ") {
+                    if let Some(name) = left.split_whitespace().next() { map.entry(name.to_string()).or_insert_with(|| PathBuf::from(path.trim())); }
+                }
+            }
+            (map, None)
+        }
+        _ => (HashMap::new(), Some("ldconfig не смог проверить системный кэш библиотек".to_string())),
+    };
+    let dynamic_info = String::from_utf8_lossy(&output.stdout);
+    let search_directories = elf_search_directories(binary, &dynamic_info);
+    let mut components = Vec::new();
+    let mut package_names = Vec::new();
+    for library in libraries {
+        let (component, purpose) = library_description(&library);
+        let resolved_path = available_libraries.get(&library).filter(|path| path.is_file()).cloned().or_else(|| {
+            search_directories.iter().map(|directory| directory.join(&library)).find(|candidate| candidate.is_file())
+        });
+        let status = if resolved_path.is_some() { DependencyStatus::Available }
+            else if loader_error.is_some() { DependencyStatus::Unknown }
+            else { DependencyStatus::Missing };
+        let package = resolved_path.as_deref().and_then(package_owner)
+            .or_else(|| package_hint_for_library(&library).map(str::to_string));
+        if let Some(name) = &package {
+            if !package_names.contains(name) { package_names.push(name.clone()); }
+        }
+        components.push(RuntimeDependency { library, component, purpose, status, package });
+    }
+    let packages = package_names.iter().map(|name| package_info(name)).collect();
+    let mut notes = vec!["Показаны только прямые библиотеки ELF; транзитивные зависимости, dlopen-плагины и запускаемые отдельно команды могут отсутствовать. Проверка сверяет кэш системного загрузчика, LD_LIBRARY_PATH и пути RPATH/RUNPATH; фактическое окружение запуска может отличаться. Размеры пакетов общие для системы и не приписываются программе.".to_string()];
+    if let Some(error) = loader_error { notes.push(error); }
+    DependencyInspection { components, packages, note: Some(notes.join(" ")) }
+}
+fn collect_app_info(app: &AppEntry, paths: &AppPaths, executable_override: Option<&Path>) -> AppInfo {
+    let installed = app_is_installed(app, paths);
+    let binary = executable_override.map(Path::to_path_buf).unwrap_or_else(|| paths.launch_binary(app));
+    let executable = match file_size(&binary) {
+        Ok(bytes) => SizeMeasure { bytes: Some(bytes), reason: None },
+        Err(error) => unknown_size(error),
+    };
+    let installed_files = if installed {
+        match installed_files_size(app, paths) { Ok(bytes) => SizeMeasure { bytes: Some(bytes), reason: None }, Err(error) => unknown_size(error) }
+    } else { unknown_size("приложение ещё не установлено; учитываются только файлы в системных папках Nexora после установки") };
+    let source = paths.app(app);
+    let source_files = match source_file_size(&source) { Ok(bytes) => SizeMeasure { bytes: Some(bytes), reason: None }, Err(error) => unknown_size(error) };
+    let git_path = source.join(".git");
+    let git_metadata = if git_path.is_dir() {
+        match tree_size(&git_path) { Ok(bytes) => SizeMeasure { bytes: Some(bytes), reason: None }, Err(error) => unknown_size(error) }
+    } else if git_path.is_file() { unknown_size("рабочее дерево Git вынесено за пределы папки исходников") }
+    else { unknown_size("Git-метаданные не найдены") };
+    let build_output = match tree_size(&source.join("target")) { Ok(bytes) => SizeMeasure { bytes: Some(bytes), reason: None }, Err(_) => unknown_size("папка target отсутствует или её размер нельзя прочитать") };
+    let dependencies = if binary.is_file() { inspect_binary_dependencies(&binary) }
+        else { DependencyInspection { note: Some("До появления исполняемого файла список динамических библиотек проверить нельзя".into()), ..Default::default() } };
+    AppInfo { app: app.clone(), executable, installed_files, source_files, git_metadata, build_output, dependencies }
+}
 fn check_one_app_update(app: &AppEntry, paths: &AppPaths, shutdown: &AtomicBool) -> Result<bool, String> {
     if !app_is_installed(app, paths) { return Err("Программа не отмечена как установленная; проверка обновления пропущена".into()); }
     let source = paths.app(app);
@@ -849,6 +1138,14 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                 let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка завершена, но исполняемый файл не найден".into()));
                 return false;
             };
+            let dependencies = inspect_binary_dependencies(&built);
+            if dependencies.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing) {
+                let mut info = collect_app_info(app, paths, Some(&built));
+                info.dependencies = dependencies;
+                let _ = events.send(Event::AppInfoReady(info));
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Установка остановлена: не найдены известные необходимые библиотеки. Проверьте сведения о программе".into()));
+                return false;
+            }
             let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&app.binary);
             match copy_executable(&built, &paths.binary(app)) {
                 Ok(()) => {
@@ -892,6 +1189,7 @@ fn process_job(job: Job, settings: &mut Settings, update_cache: &mut HashMap<Str
         }
         Job::CheckUpdates => run_update_checks(settings, update_cache, paths, events, shutdown, None),
         Job::CheckUpdate(app) => run_update_checks(settings, update_cache, paths, events, shutdown, Some(app)),
+        Job::InspectApp(app) => { let info = collect_app_info(&app, paths, None); let _ = events.send(Event::AppInfoReady(info)); }
         Job::Install(app) => {
             if !settings.apps.iter().any(|item| item.repo == app.repo) { settings.apps.push(app.clone()); save_settings(settings, paths); }
             let target = paths.app(&app);
@@ -990,6 +1288,15 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
         }
         Job::Launch(app) => {
             let binary = paths.launch_binary(&app);
+            let inspection = inspect_binary_dependencies(&binary);
+            let missing = inspection.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing);
+            if missing {
+                let mut info = collect_app_info(&app, paths, Some(&binary));
+                info.dependencies = inspection;
+                let _ = events.send(Event::AppInfoReady(info));
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Запуск остановлен: не найдены известные необходимые библиотеки. Откройте сведения о программе".into()));
+                return;
+            }
             let project = paths.project(&app);
             let _ = fs::create_dir_all(&project);
             let mut command = Command::new(&binary);
@@ -1001,6 +1308,14 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
         }
         Job::LaunchFile(app, file) => {
             let binary = paths.launch_binary(&app);
+            let inspection = inspect_binary_dependencies(&binary);
+            if inspection.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing) {
+                let mut info = collect_app_info(&app, paths, Some(&binary));
+                info.dependencies = inspection;
+                let _ = events.send(Event::AppInfoReady(info));
+                let _ = events.send(Event::Notice("Не удалось открыть файл: сначала проверьте отсутствующие библиотеки в сведениях о программе".into()));
+                return;
+            }
             let mut command = Command::new(&binary);
             command.arg(&file).current_dir(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             match spawn_reaped(command) {
@@ -1316,6 +1631,8 @@ struct Nexora {
     pending_packages: HashSet<String>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
     show_logs: Option<String>,
+    app_info: Option<AppInfo>,
+    confirm_package: Option<(String, String)>,
     add_repo: String,
     add_name: String,
     add_binary: String,
@@ -1348,7 +1665,7 @@ impl Nexora {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, update_check: UpdateCheckUi::default(), system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
+        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, app_info: None, confirm_package: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, update_check: UpdateCheckUi::default(), system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
     }
     fn enqueue_job(&mut self, job: Job) -> bool {
         match self.jobs.try_send(job) {
@@ -1487,6 +1804,7 @@ impl Nexora {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0), |ui| {
+                        if ui.button("Информация о программе").clicked() { let _ = self.enqueue_job(Job::InspectApp(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(state.installed && !state.busy, egui::Button::new(format!("{}  Запустить", egui_phosphor::regular::PLAY))).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(state.installed && !state.busy && !self.update_check.running, egui::Button::new(format!("{}  Проверить обновление", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { self.request_update_check(Some(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(source_exists && !state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
@@ -1505,7 +1823,8 @@ impl Nexora {
                 else if state.installed { ui.label(egui::RichText::new("Установлена · v0.1.0").small().color(egui::Color32::from_rgb(104, 207, 144))); }
                 else { ui.label(egui::RichText::new("Готово к установке").small().color(egui::Color32::from_rgb(81, 195, 220))); }
             });
-            ui.label(egui::RichText::new(format!("{} · Коммит {}", if state.disk_size > 0 { human_size(state.disk_size) } else { "Размер неизвестен".into() }, if state.last_commit.is_empty() { "—" } else { state.last_commit.as_str() })).small().color(egui::Color32::from_rgb(125, 135, 153)));
+            let size_label = ui.label(egui::RichText::new(format!("Исполняемый файл: {} · Коммит {}", if state.disk_size > 0 { human_size(state.disk_size) } else { "Неизвестно".into() }, if state.last_commit.is_empty() { "—" } else { state.last_commit.as_str() })).small().color(egui::Color32::from_rgb(125, 135, 153)));
+            size_label.on_hover_text("На карточке указан размер только основного исполняемого файла Nexora. Другие установленные файлы и исходники можно посмотреть в «Информация о программе». Общие системные библиотеки сюда не включены.");
             if state.busy { ui.add_space(6.0); ui.add(egui::ProgressBar::new(state.progress).animate(true).text(&state.status)); }
             if state.update_checking { ui.add_space(5.0); ui.add(egui::ProgressBar::new(0.45).animate(true).text("Проверка версии на GitHub…")); }
             if let Some(error) = &state.update_error {
@@ -1802,6 +2121,7 @@ impl eframe::App for Nexora {
                         format!("Проверка завершена: проверено {checked} из {total}; ошибок: {errors}. Подробности указаны в карточках программ и журнале")
                     };
                 }
+                Event::AppInfoReady(info) => { self.app_info = Some(info); }
                 Event::Log(app, line) => {
                     if !self.logs.contains_key(&app) && self.logs.len() >= 32 {
                         if let Some(oldest) = self.logs.keys().next().cloned() { self.logs.remove(&oldest); self.log_bytes.remove(&oldest); }
@@ -1833,6 +2153,9 @@ impl eframe::App for Nexora {
                     self.pending_packages.remove(&package);
                     self.system_checked = false;
                     self.notice = if success { format!("Пакет {package} установлен") } else { format!("Не удалось установить пакет {package}") };
+                    if success {
+                        if let Some(app) = self.app_info.as_ref().map(|info| info.app.clone()) { let _ = self.enqueue_job(Job::InspectApp(app)); }
+                    }
                 },
                 Event::Notice(message) => self.notice = message,
             }
@@ -1920,6 +2243,79 @@ impl eframe::App for Nexora {
             });
         });
         if self.add_dialog_open { self.add_dialog(ctx); }
+        if let Some(info) = self.app_info.clone() {
+            let mut open = true;
+            egui::Window::new(format!("Информация о программе — {}", info.app.name)).open(&mut open).default_size([700.0, 620.0]).resizable(true).show(ctx, |ui| {
+                ui.heading("Размеры");
+                ui.label("Размер исполняемого файла — основной бинарник программы. Установленные файлы — только файлы, размещённые Nexora (бинарник, ярлык и значок); пользовательские проекты, медиа и записи не учитываются. Это отдельные показатели, их нельзя складывать: бинарник входит в установленные файлы, а сборка может содержать ту же программу.");
+                let show_size = |ui: &mut egui::Ui, title: &str, measure: &SizeMeasure| {
+                    let value = measure.bytes.map(human_size).unwrap_or_else(|| "Неизвестно".into());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(title);
+                        ui.label(value);
+                        if let Some(reason) = &measure.reason { ui.label(egui::RichText::new(format!("— {reason}")).small().color(egui::Color32::from_rgb(166, 173, 188))); }
+                    });
+                };
+                show_size(ui, "Исполняемый файл:", &info.executable);
+                show_size(ui, "Установленные файлы программы:", &info.installed_files);
+                show_size(ui, "Исходники (без .git и target):", &info.source_files);
+                show_size(ui, "Git-метаданные:", &info.git_metadata);
+                show_size(ui, "Результаты сборки (target):", &info.build_output);
+                ui.add_space(12.0);
+                ui.separator();
+                ui.heading("Известные системные компоненты");
+                ui.label("Список неполный: показаны прямые ELF-библиотеки, а плагины, динамическая загрузка и транзитивные зависимости могут отсутствовать. Общие библиотеки обслуживают несколько программ; их полный размер нельзя приписывать одной программе или суммировать повторно.");
+                if let Some(note) = &info.dependencies.note { ui.label(egui::RichText::new(note).small().color(egui::Color32::from_rgb(156, 168, 190))); }
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    if info.dependencies.components.is_empty() { ui.label("Сведения о библиотеках недоступны."); }
+                    for dependency in &info.dependencies.components {
+                        let (status, color) = match dependency.status {
+                            DependencyStatus::Available => ("Доступен", egui::Color32::from_rgb(95, 211, 147)),
+                            DependencyStatus::Missing => ("Не найден", egui::Color32::from_rgb(245, 133, 112)),
+                            DependencyStatus::Unknown => ("Не удалось проверить", egui::Color32::from_rgb(238, 184, 87)),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(status).color(color));
+                            ui.strong(&dependency.component);
+                            ui.label(format!("({}) — {}", dependency.library, dependency.purpose));
+                            if let Some(package) = &dependency.package { ui.label(egui::RichText::new(format!("Пакет CachyOS/Arch: {package}")).small()); }
+                        });
+                    }
+                    if !info.dependencies.packages.is_empty() {
+                        ui.separator();
+                        ui.strong("Пакеты pacman");
+                        for package in &info.dependencies.packages {
+                            ui.horizontal_wrapped(|ui| {
+                                let installed = if !package.checked { "не удалось проверить" } else if package.installed { "установлен" } else { "не найден" };
+                                ui.label(format!("{} — {installed}", package.name));
+                                if let Some(size) = &package.installed_size { ui.label(format!("размер системного пакета: {size}")); }
+                                let has_missing = info.dependencies.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing && dependency.package.as_deref() == Some(package.name.as_str()));
+                                let pending = self.pending_packages.contains(&package.name);
+                                if has_missing && !package.installed && ui.add_enabled(!pending, egui::Button::new(if pending { "Установка…" } else { "Установить пакет…" })).clicked() {
+                                    self.confirm_package = Some((package.name.clone(), info.app.name.clone()));
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+            if !open { self.app_info = None; }
+        }
+        if let Some((package, app_name)) = self.confirm_package.clone() {
+            let mut open = true;
+            egui::Window::new("Подтверждение установки системного пакета").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Установить пакет {package} для проверки/запуска программы {app_name}?") );
+                ui.label("Будет запущен системный запрос прав администратора (pkexec/pacman). Пакет общий для системы и может использоваться другими программами. Nexora не удаляет системные пакеты при удалении приложений.");
+                ui.horizontal(|ui| {
+                    if ui.button("Установить пакет").clicked() {
+                        if self.enqueue_job(Job::InstallPackage(package.clone())) { self.pending_packages.insert(package.clone()); }
+                        self.confirm_package = None;
+                    }
+                    if ui.button("Отмена").clicked() { self.confirm_package = None; }
+                });
+            });
+            if !open { self.confirm_package = None; }
+        }
         if let Some(name) = self.show_logs.clone() {
             let mut open = true;
             egui::Window::new(format!("Журнал сборки — {name}")).open(&mut open).default_size([760.0, 470.0]).show(ctx, |ui| {
@@ -1931,6 +2327,10 @@ impl eframe::App for Nexora {
         }
     }
 }
+#[cfg(test)]
+#[path = "size_dependency_tests.rs"]
+mod size_dependency_tests;
+
 fn main() -> eframe::Result<()> {
     let paths = AppPaths::new();
     paths.ensure();
