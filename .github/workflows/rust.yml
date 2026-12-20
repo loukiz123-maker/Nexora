@@ -17,6 +17,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
       - name: Run tests
-        run: cargo test
+        shell: bash
+        run: |
+          set +e
+          cargo test --message-format short 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          result=${PIPESTATUS[0]}
+          if [[ $result -ne 0 ]]; then
+            tail -n 50 "$RUNNER_TEMP/cargo-test.log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$result"
+          fi
       - name: Build release binary
-        run: cargo build --release
+        shell: bash
+        run: |
+          set +e
+          cargo build --release --message-format short 2>&1 | tee "$RUNNER_TEMP/cargo-release.log"
+          result=${PIPESTATUS[0]}
+          if [[ $result -ne 0 ]]; then
+            tail -n 50 "$RUNNER_TEMP/cargo-release.log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$result"
+          fi
