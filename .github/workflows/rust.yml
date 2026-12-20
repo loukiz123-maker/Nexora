@@ -17,9 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
         with:
-          save-if: ${{ always() }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ github.sha }}
+          restore-keys: cargo-${{ runner.os }}-
+          save-always: true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
