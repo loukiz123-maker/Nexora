@@ -2,7 +2,7 @@
 name = "nexora"
 version = "0.1.0"
 edition = "2021"
-description = "Менеджер приложений для Arch Linux и CachyOS"
+description = "Центр приложений для Arch Linux и CachyOS"
 
 [[bin]]
 name = "nexora"
@@ -15,6 +15,7 @@ crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.release]
 lto = true
