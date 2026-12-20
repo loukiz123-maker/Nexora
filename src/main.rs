@@ -313,24 +313,91 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths) {
         }
     }
 }
-fn create_shortcut(app: &AppEntry, paths: &AppPaths) {
-    let Some(home) = dirs::home_dir() else { return; };
+fn desktop_stem(app: &AppEntry) -> String {
+    let binary = safe_folder(&app.binary);
+    if !binary.is_empty() { return binary; }
+    let name = safe_folder(&app.name);
+    if name.is_empty() { "nexora-app".into() } else { name }
+}
+fn desktop_exec(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")
+}
+fn desktop_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+}
+fn desktop_user_dir(home: &Path) -> PathBuf {
+    Command::new("xdg-user-dir").arg("DESKTOP").output().ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| PathBuf::from(value.trim()))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join("Desktop"))
+}
+fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
+    let home = dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю папку".to_string())?;
     let applications = home.join(".local/share/applications");
     let icon_dir = home.join(".local/share/icons");
-    let _ = fs::create_dir_all(&applications);
-    let _ = fs::create_dir_all(&icon_dir);
-    let icon = icon_dir.join(format!("{}.png", app.binary));
+    fs::create_dir_all(&applications).map_err(|error| format!("Не удалось создать папку меню приложений: {error}"))?;
+    fs::create_dir_all(&icon_dir).map_err(|error| format!("Не удалось создать папку значков: {error}"))?;
+    let stem = desktop_stem(app);
+    let icon = icon_dir.join(format!("{stem}.png"));
     let app_icon = paths.app(app).join("assets/icon.png");
     let fallback_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
-    let source_icon = if app_icon.is_file() { app_icon } else { fallback_icon };
-    if let Err(error) = fs::copy(&source_icon, &icon) { eprintln!("Не удалось установить значок приложения: {error}"); }
+    let source_icon = if image::open(&app_icon).is_ok() { app_icon } else { fallback_icon };
+    if image::open(&source_icon).is_err() { return Err("Не найден корректный PNG-значок приложения или Nexora".into()); }
+    fs::copy(&source_icon, &icon).map_err(|error| format!("Не удалось установить значок приложения: {error}"))?;
+
     let executable = paths.launch_binary(app);
-    let desktop = format!("[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n", app.name.replace('\\', "\\\\").replace('"', "\\\""), executable.display().to_string().replace('\\', "\\\\").replace('"', "\\\""), icon.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
-    let filename = format!("{}.desktop", app.binary);
-    let _ = fs::write(applications.join(&filename), &desktop);
-    let desktop_dir = Command::new("xdg-user-dir").arg("DESKTOP").output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).map(|value| PathBuf::from(value.trim())).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
-    if fs::create_dir_all(&desktop_dir).is_ok() { let _ = fs::write(desktop_dir.join(&filename), desktop); }
+    if !is_executable_file(&executable) { return Err(format!("Исполняемый файл не найден или не запускается: {}", executable.display())); }
+    let filename = format!("{stem}.desktop");
+    let desktop_path = applications.join(&filename);
+    let desktop = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nPath={}\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n",
+        desktop_value(&app.name), desktop_exec(&executable), desktop_value(&paths.project(app).display().to_string()), desktop_value(&icon.display().to_string())
+    );
+    let temporary = applications.join(format!(".{stem}.tmp.desktop"));
+    fs::write(&temporary, &desktop).map_err(|error| format!("Не удалось записать ярлык: {error}"))?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755)) {
+            let _ = fs::remove_file(&temporary);
+            return Err(format!("Не удалось сделать ярлык запускаемым: {error}"));
+        }
+    }
+    if Command::new("desktop-file-validate").arg(&temporary).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| !status.success()) {
+        let _ = fs::remove_file(&temporary);
+        return Err("desktop-file-validate отклонил созданный ярлык".into());
+    }
+    fs::rename(&temporary, &desktop_path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        format!("Не удалось установить ярлык в меню приложений: {error}")
+    })?;
+
+    let desktop_dir = desktop_user_dir(&home);
+    if desktop_dir.is_dir() { let _ = fs::copy(&desktop_path, desktop_dir.join(&filename)); }
     let _ = Command::new("update-desktop-database").arg(&applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    for command in ["kbuildsycoca6", "kbuildsycoca5"] {
+        if Command::new(command).arg("--noincremental").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success()) { break; }
+    }
+    Ok(())
+}
+fn remove_shortcut(app: &AppEntry) -> Result<(), String> {
+    let home = dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю папку".to_string())?;
+    let stem = desktop_stem(app);
+    let applications = home.join(".local/share/applications");
+    let icon = home.join(".local/share/icons").join(format!("{stem}.png"));
+    let desktop = desktop_user_dir(&home).join(format!("{stem}.desktop"));
+    for path in [applications.join(format!("{stem}.desktop")), desktop, icon] {
+        match fs::remove_file(&path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("Не удалось удалить {}: {error}", path.display())),
+        }
+    }
+    let _ = Command::new("update-desktop-database").arg(&applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    for command in ["kbuildsycoca6", "kbuildsycoca5"] {
+        if Command::new(command).arg("--noincremental").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success()) { break; }
+    }
+    Ok(())
 }
 fn manifest_binary_names(source: &Path) -> Vec<String> {
     let Ok(contents) = fs::read_to_string(source.join("Cargo.toml")) else { return Vec::new(); };
@@ -410,8 +477,16 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                 Ok(()) => {
                     if let Err(error) = copy_executable(&built, &local_bin) { send_log(events, paths, &app.name, format!("Не удалось скопировать файл в ~/.local/bin: {error}")); }
                     send_log(events, paths, &app.name, format!("Исполняемый файл {} установлен в Nexora/Bin и ~/.local/bin", built.display()));
-                    create_shortcut(app, paths);
-                    let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into()));
+                    match create_shortcut(app, paths) {
+                        Ok(()) => {
+                            send_log(events, paths, &app.name, "Ярлык меню KDE создан и запускает установленный исполняемый файл напрямую".into());
+                            let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into()));
+                        }
+                        Err(error) => {
+                            send_log(events, paths, &app.name, format!("Программа собрана, но ярлык меню не создан: {error}"));
+                            let _ = events.send(Event::Finished(app.name.clone(), false, format!("Сборка завершена, но ярлык меню не создан: {error}")));
+                        }
+                    }
                 }
                 Err(error) => {
                     send_log(events, paths, &app.name, format!("Не удалось установить бинарный файл: {error}"));
@@ -493,18 +568,16 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         }
         Job::Remove(app) => {
             let source = paths.app(&app);
-            let result = if source.exists() { fs::remove_dir_all(source) } else { Ok(()) };
+            // Проектные данные в paths.project(&app) намеренно не затрагиваются.
+            let source_result = if source.exists() { fs::remove_dir_all(&source) } else { Ok(()) };
+            let shortcut_result = remove_shortcut(&app);
             let _ = fs::remove_file(paths.binary(&app));
-            if let Some(home) = dirs::home_dir() {
-                let _ = fs::remove_file(home.join(".local/bin").join(&app.binary));
-                let _ = fs::remove_file(home.join(".local/share/applications").join(format!("{}.desktop", app.binary)));
-                let _ = fs::remove_file(home.join(".local/share/icons").join(format!("{}.png", app.binary)));
-                let desktop_dir = Command::new("xdg-user-dir").arg("DESKTOP").output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).map(|value| PathBuf::from(value.trim())).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
-                let _ = fs::remove_file(desktop_dir.join(format!("{}.desktop", app.binary)));
-                let applications = home.join(".local/share/applications");
-                let _ = Command::new("update-desktop-database").arg(applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            if let Some(home) = dirs::home_dir() { let _ = fs::remove_file(home.join(".local/bin").join(&app.binary)); }
+            match (source_result, shortcut_result) {
+                (Ok(()), Ok(())) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Программа удалена из Nexora; проекты сохранены".into())); }
+                (Err(error), _) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Не удалось удалить программу: {error}"))); }
+                (_, Err(error)) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Программа удалена, но ярлык не удалён: {error}"))); }
             }
-            match result { Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Программа удалена из Nexora".into())); }, Err(e) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Не удалось удалить программу: {e}"))); } }
         }
         Job::Launch(app) => {
             let binary = paths.launch_binary(&app);
@@ -531,7 +604,13 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         }
         Job::OpenApp(app) => { let _ = fs::create_dir_all(paths.app(&app)); let _ = Command::new("xdg-open").arg(paths.app(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
         Job::OpenProject(app) => { let _ = fs::create_dir_all(paths.project(&app)); let _ = Command::new("xdg-open").arg(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
-        Job::Shortcut(app) => create_shortcut(&app, paths),
+        Job::Shortcut(app) => {
+            let message = match create_shortcut(&app, paths) {
+                Ok(()) => format!("Ярлык {} создан в меню приложений и запускает программу напрямую", app.name),
+                Err(error) => format!("Не удалось создать ярлык {}: {error}", app.name),
+            };
+            let _ = events.send(Event::Notice(message));
+        },
         Job::SelfUpdate => {
             if let Some(root) = repo_root() {
                 let result = (|| -> Result<(), String> {
@@ -823,6 +902,7 @@ impl Nexora {
         if name.trim().is_empty() { self.notice = "Введите название приложения".into(); return; }
         let app = AppEntry { name, repo: url, binary };
         if self.settings.apps.iter().any(|item| item.repo == app.repo) { self.notice = "Это приложение уже есть в каталоге".into(); return; }
+        if self.settings.apps.iter().any(|item| item.binary == app.binary) { self.notice = "Приложение с таким именем исполняемого файла уже добавлено".into(); return; }
         self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths); let _ = self.jobs.send(Job::Install(app)); self.notice = "Установка приложения запущена".into(); self.page = 1;
     }
     fn filtered(&self, app: &AppEntry) -> bool {
@@ -853,7 +933,7 @@ impl Nexora {
                         if ui.button(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); let _ = self.jobs.send(Job::CleanBuild(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.jobs.send(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.jobs.send(Job::OpenProject(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { let _ = self.jobs.send(Job::Shortcut(app.clone())); self.notice = "Ярлык добавлен на рабочий стол и в меню приложений".into(); ui.close_menu(); }
+                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { let _ = self.jobs.send(Job::Shortcut(app.clone())); self.notice = "Создаётся ярлык приложения…".into(); ui.close_menu(); }
                         if ui.button(format!("{}  Показать лог сборки", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
                         if ui.button(format!("{}  Удалить программу", egui_phosphor::regular::TRASH)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); let _ = self.jobs.send(Job::Remove(app.clone())); ui.close_menu(); }
                     });
@@ -1067,8 +1147,8 @@ impl eframe::App for Nexora {
                 Event::Finished(app, ok, status) => {
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.error = !ok; state.status = status.clone();
-                    if status == "Сборка завершена" { state.installed = true; state.update = false; }
-                    if status == "Программа удалена из Nexora" { state.installed = false; state.update = false; }
+                    if status.starts_with("Сборка завершена") { state.installed = true; state.update = false; }
+                    if status.starts_with("Программа удалена") { state.installed = false; state.update = false; }
                     self.notice = status; let _ = self.jobs.send(Job::Scan);
                 }
                 Event::SelfUpdate(update) => self.self_update = update,
