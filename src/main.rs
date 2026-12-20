@@ -1161,10 +1161,12 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                 return false;
             }
             let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&app.binary);
-            match copy_executable(&built, &paths.binary(app)) {
+            match replace_executable(&built, &paths.binary(app)) {
                 Ok(()) => {
-                    if let Err(error) = copy_executable(&built, &local_bin) { send_log(events, paths, &app.name, format!("Не удалось скопировать файл в ~/.local/bin: {error}")); }
-                    send_log(events, paths, &app.name, format!("Исполняемый файл {} установлен в Nexora/Bin и ~/.local/bin", built.display()));
+                    if !same_executable_path(&paths.binary(app), &local_bin) {
+                        if let Err(error) = replace_executable(&built, &local_bin) { send_log(events, paths, &app.name, format!("Не удалось атомарно обновить ~/.local/bin: {error}")); }
+                    }
+                    send_log(events, paths, &app.name, format!("Исполняемый файл {} атомарно установлен в Nexora/Bin и ~/.local/bin", built.display()));
                     match create_shortcut(app, paths) {
                         Ok(()) => {
                             send_log(events, paths, &app.name, "Ярлык меню KDE создан и запускает установленный исполняемый файл напрямую".into());
@@ -1184,8 +1186,8 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                     }
                 }
                 Err(error) => {
-                    send_log(events, paths, &app.name, format!("Не удалось установить бинарный файл: {error}"));
-                    let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось установить исполняемый файл".into()));
+                    send_log(events, paths, &app.name, format!("Не удалось атомарно установить бинарный файл: {error}"));
+                    let _ = events.send(Event::Finished(app.name.clone(), false, format!("Сборка прошла, но атомарная установка не удалась: {error}")));
                 }
             }
         }
@@ -2374,7 +2376,7 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{bundled_icon_bytes, description, explain_git_fetch_error, is_executable_file, redact_git_credentials, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
-    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    use std::{fs, path::Path, time::{SystemTime, UNIX_EPOCH}};
 
     #[test]
     fn folder_names_support_russian_text() {
@@ -2439,6 +2441,33 @@ mod tests {
             bytes
         }).collect::<Vec<_>>();
         assert!(icons.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn atomic_update_replaces_an_executable_while_its_old_process_keeps_running() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir().join(format!("nexora-running-update-test-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("new-binary");
+        let target = directory.join("running-binary");
+        if !Path::new("/usr/bin/sleep").is_file() || !Path::new("/usr/bin/true").is_file() {
+            fs::remove_dir_all(directory).unwrap();
+            return;
+        }
+        fs::copy("/usr/bin/true", &source).unwrap();
+        fs::copy("/usr/bin/sleep", &target).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut running = std::process::Command::new(&target).arg("2").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(running.try_wait().unwrap().is_none(), "old executable should still be running");
+        replace_executable(&source, &target).unwrap();
+        assert!(running.wait().unwrap().success(), "the old process should finish normally");
+        assert!(std::process::Command::new(&target).status().unwrap().success(), "the new executable should run from the replaced path");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(unix)]
