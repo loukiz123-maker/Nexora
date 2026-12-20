@@ -55,6 +55,8 @@ struct AppState {
     progress: f32,
     status: String,
     error: bool,
+    disk_size: u64,
+    last_commit: String,
 }
 
 #[derive(Clone)]
@@ -63,6 +65,7 @@ struct AppPaths {
     apps: PathBuf,
     bin: PathBuf,
     projects: PathBuf,
+    media: PathBuf,
     config: PathBuf,
     logs: PathBuf,
 }
@@ -71,12 +74,14 @@ impl AppPaths {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let root = home.join("Nexora");
         Self {
-            apps: root.join("Apps"), bin: root.join("Bin"), projects: root.join("Projects"),
+            apps: root.join("Apps"), bin: root.join("Bin"), projects: root.join("Projects"), media: root.join("Media"),
             config: root.join("Config"), logs: root.join("Logs"), root,
         }
     }
     fn ensure(&self) {
-        for dir in [&self.apps, &self.bin, &self.projects, &self.config, &self.logs] { let _ = fs::create_dir_all(dir); }
+        for dir in [&self.apps, &self.bin, &self.projects, &self.media, &self.config, &self.logs] { let _ = fs::create_dir_all(dir); }
+        let _ = fs::create_dir_all(self.media.join("Recordings"));
+        let _ = fs::create_dir_all(self.media.join("Audio"));
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let studio_target = self.apps.join("NexoraStudio");
         self.migrate_directory(&home.join("KadrixStudio"), &studio_target);
@@ -142,8 +147,12 @@ enum Job {
     Install(AppEntry),
     Update(AppEntry),
     Build(AppEntry),
+    CleanBuild(AppEntry),
     Remove(AppEntry),
     Launch(AppEntry),
+    LaunchFile(AppEntry, PathBuf),
+    OpenPath(PathBuf),
+    InstallPackage(String),
     OpenApp(AppEntry),
     OpenProject(AppEntry),
     Shortcut(AppEntry),
@@ -155,6 +164,7 @@ enum Event {
     Progress(String, f32, String),
     Finished(String, bool, String),
     SelfUpdate(bool),
+    Notice(String),
 }
 
 fn safe_folder(name: &str) -> String {
@@ -275,9 +285,11 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>) {
     let mut states = HashMap::new();
     for app in &settings.apps {
         let path = paths.app(app);
-        let installed = is_executable_file(&paths.launch_binary(app));
-        let mut state = AppState { installed, ..Default::default() };
+        let binary = paths.launch_binary(app);
+        let installed = is_executable_file(&binary);
+        let mut state = AppState { installed, disk_size: fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0), ..Default::default() };
         if path.join(".git").exists() {
+            state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&path)).ok().map(|value| value.trim().to_string()).unwrap_or_default();
             let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
             let latest = fetch_all_branches(&path).and_then(|_| latest_remote_cargo_branch(&path).map(|(_, revision)| revision)).ok();
             state.update = matches!((head, latest), (Some(local), Some(remote)) if local.trim() != remote.trim());
@@ -312,8 +324,12 @@ fn create_shortcut(app: &AppEntry, paths: &AppPaths) {
     let fallback_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
     let source_icon = if app_icon.is_file() { app_icon } else { fallback_icon };
     if let Err(error) = fs::copy(&source_icon, &icon) { eprintln!("Не удалось установить значок приложения: {error}"); }
-    let desktop = format!("[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n", app.name, paths.binary(app).display(), icon.display());
-    let _ = fs::write(applications.join(format!("{}.desktop", app.binary)), desktop);
+    let executable = paths.launch_binary(app);
+    let desktop = format!("[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n", app.name.replace('\\', "\\\\").replace('"', "\\\""), executable.display().to_string().replace('\\', "\\\\").replace('"', "\\\""), icon.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let filename = format!("{}.desktop", app.binary);
+    let _ = fs::write(applications.join(&filename), &desktop);
+    let desktop_dir = Command::new("xdg-user-dir").arg("DESKTOP").output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).map(|value| PathBuf::from(value.trim())).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
+    if fs::create_dir_all(&desktop_dir).is_ok() { let _ = fs::write(desktop_dir.join(&filename), desktop); }
     let _ = Command::new("update-desktop-database").arg(&applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 fn manifest_binary_names(source: &Path) -> Vec<String> {
@@ -468,6 +484,13 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             }
             build_app(&app, paths, settings.native_cpu, events);
         }
+        Job::CleanBuild(app) => {
+            let source = paths.app(&app);
+            match run_cmd("cargo", &["clean"], Some(&source)) {
+                Ok(output) => { for line in output.lines() { send_log(events, paths, &app.name, line.into()); } build_app(&app, paths, settings.native_cpu, events); }
+                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось очистить предыдущую сборку".into())); }
+            }
+        }
         Job::Remove(app) => {
             let source = paths.app(&app);
             let result = if source.exists() { fs::remove_dir_all(source) } else { Ok(()) };
@@ -476,6 +499,8 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                 let _ = fs::remove_file(home.join(".local/bin").join(&app.binary));
                 let _ = fs::remove_file(home.join(".local/share/applications").join(format!("{}.desktop", app.binary)));
                 let _ = fs::remove_file(home.join(".local/share/icons").join(format!("{}.png", app.binary)));
+                let desktop_dir = Command::new("xdg-user-dir").arg("DESKTOP").output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).map(|value| PathBuf::from(value.trim())).filter(|path| path.is_absolute()).unwrap_or_else(|| home.join("Desktop"));
+                let _ = fs::remove_file(desktop_dir.join(format!("{}.desktop", app.binary)));
                 let applications = home.join(".local/share/applications");
                 let _ = Command::new("update-desktop-database").arg(applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
@@ -488,6 +513,20 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             match Command::new(&binary).current_dir(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
                 Ok(_) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Приложение открыто".into())); }
                 Err(e) => { let message = format!("Не удалось запустить программу: {e}"); send_log(events, paths, &app.name, format!("{} ({})", message, binary.display())); let _ = events.send(Event::Finished(app.name.clone(), false, message)); }
+            }
+        }
+        Job::LaunchFile(app, file) => {
+            let binary = paths.launch_binary(&app);
+            match Command::new(&binary).arg(&file).current_dir(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(_) => { let _ = events.send(Event::Notice(format!("Файл открыт в {}", app.name))); }
+                Err(error) => { let _ = events.send(Event::Notice(format!("Не удалось запустить {}: {error}", app.name))); }
+            }
+        }
+        Job::OpenPath(path) => { let _ = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
+        Job::InstallPackage(package) => {
+            match Command::new("pkexec").arg("pacman").arg("-S").arg("--noconfirm").arg(&package).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(_) => { let _ = events.send(Event::Notice(format!("Запущена установка пакета {package}"))); }
+                Err(error) => { let _ = events.send(Event::Notice(format!("Не удалось запустить установку пакета: {error}"))); }
             }
         }
         Job::OpenApp(app) => { let _ = fs::create_dir_all(paths.app(&app)); let _ = Command::new("xdg-open").arg(paths.app(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
@@ -554,12 +593,12 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
     let variant = match name {
         "NexoraStudio" => 6,
         "NexoraRec" => 2,
-        "NexoraFX" => 5,
+        "NexoraFX" => 8,
         "NexoraPlay" => 7,
-        "NexoraMusic" => 1,
+        "NexoraMusic" => 9,
         "NexoraShot" => 0,
-        "NexoraGrab" => 3,
-        "NexoraConvert" => 4,
+        "NexoraGrab" => 10,
+        "NexoraConvert" => 3,
         _ => (name.bytes().fold(0usize, |sum, b| sum + b as usize) % 6) as u8,
     };
     match variant {
@@ -575,8 +614,9 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
             }
         }
         2 => {
-            ui.painter().circle_stroke(center, 19.0, egui::Stroke::new(3.0, white));
-            ui.painter().circle_filled(center, 7.0, white);
+            ui.painter().circle_stroke(center, 21.0, egui::Stroke::new(4.0, egui::Color32::from_rgb(255, 120, 112)));
+            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0, white));
+            ui.painter().circle_filled(center, 6.0, white);
         }
         3 => {
             ui.painter().line_segment([egui::pos2(rect.left() + 17.0, center.y - 7.0), egui::pos2(rect.right() - 16.0, center.y - 7.0)], egui::Stroke::new(3.0, white));
@@ -596,11 +636,31 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
             }).collect();
             ui.painter().add(egui::Shape::convex_polygon(points, white, egui::Stroke::NONE));
         }
+        8 => {
+            for (index, x) in [rect.left() + 18.0, center.x, rect.right() - 18.0].iter().enumerate() {
+                ui.painter().line_segment([egui::pos2(*x, rect.top() + 15.0), egui::pos2(*x, rect.bottom() - 15.0)], egui::Stroke::new(3.0, egui::Color32::from_rgb(216, 224, 250)));
+                let knob_y = [center.y - 8.0, center.y + 9.0, center.y - 1.0][index];
+                ui.painter().circle_filled(egui::pos2(*x, knob_y), 5.0, egui::Color32::from_rgb(95, 244, 217));
+            }
+        }
+        9 => {
+            ui.painter().circle_stroke(center, 22.0, egui::Stroke::new(3.0, white));
+            ui.painter().circle_stroke(center, 14.0, egui::Stroke::new(2.0, egui::Color32::from_rgb(206, 255, 249)));
+            ui.painter().circle_filled(center, 4.0, white);
+            ui.painter().line_segment([egui::pos2(center.x + 4.0, center.y + 4.0), egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0)], egui::Stroke::new(2.0, white));
+        }
+        10 => {
+            let rocket = vec![egui::pos2(center.x, rect.top() + 8.0), egui::pos2(center.x + 10.0, center.y + 8.0), egui::pos2(center.x + 6.0, center.y + 14.0), egui::pos2(center.x - 6.0, center.y + 14.0), egui::pos2(center.x - 10.0, center.y + 8.0)];
+            ui.painter().add(egui::Shape::convex_polygon(rocket, white, egui::Stroke::NONE));
+            ui.painter().circle_filled(egui::pos2(center.x, center.y - 4.0), 3.0, color);
+            ui.painter().line_segment([egui::pos2(center.x, center.y + 15.0), egui::pos2(center.x, rect.bottom() - 10.0)], egui::Stroke::new(3.0, white));
+            ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 8.0, rect.bottom() - 17.0), egui::pos2(center.x, rect.bottom() - 8.0), egui::pos2(center.x + 8.0, rect.bottom() - 17.0)], white, egui::Stroke::NONE));
+        }
         7 => {
             ui.painter().circle_stroke(center, 20.0, egui::Stroke::new(3.0, white));
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 6.0, center.y - 10.0), egui::pos2(center.x + 11.0, center.y), egui::pos2(center.x - 6.0, center.y + 10.0)], white, egui::Stroke::NONE));
         }
-        _ => {
+        6 => {
             ui.painter().rect_stroke(rect.shrink(12.0), 5.0, egui::Stroke::new(3.0, white), egui::StrokeKind::Inside);
             for y in [rect.top() + 17.0, rect.bottom() - 17.0] {
                 ui.painter().circle_filled(egui::pos2(rect.left() + 17.0, y), 2.3, white);
@@ -608,7 +668,93 @@ fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle
             }
             ui.painter().add(egui::Shape::convex_polygon(vec![egui::pos2(center.x - 5.0, center.y - 9.0), egui::pos2(center.x + 9.0, center.y), egui::pos2(center.x - 5.0, center.y + 9.0)], white, egui::Stroke::NONE));
         }
+        _ => {}
     }
+}
+
+#[derive(Clone)]
+struct WorkspaceItem { path: PathBuf, kind: String, size: u64, modified: Option<std::time::SystemTime> }
+fn is_media_project_file(path: &Path) -> bool {
+    matches!(path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "wav" | "flac" | "mp3" | "ogg" | "m4a" | "nsp" | "nexora" | "kdenlive" | "mlt" | "prproj")
+}
+fn collect_workspace_files(root: &Path, kind: &str, depth: usize, result: &mut Vec<WorkspaceItem>) {
+    if depth > 3 { return; }
+    let Ok(entries) = fs::read_dir(root) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue; };
+        if name.starts_with('.') || matches!(name, "target" | "build" | "node_modules") { continue; }
+        if path.is_dir() { collect_workspace_files(&path, kind, depth + 1, result); }
+        else if path.is_file() && (kind != "Проект" || is_media_project_file(&path)) {
+            let metadata = fs::metadata(&path).ok();
+            result.push(WorkspaceItem { path, kind: kind.to_string(), size: metadata.as_ref().map(|meta| meta.len()).unwrap_or(0), modified: metadata.and_then(|meta| meta.modified().ok()) });
+        }
+    }
+}
+fn workspace_items(paths: &AppPaths) -> Vec<WorkspaceItem> {
+    let mut items = Vec::new();
+    if let Ok(entries) = fs::read_dir(&paths.projects) {
+        for entry in entries.flatten().filter(|entry| entry.path().is_dir()) {
+            let path = entry.path();
+            let metadata = fs::metadata(&path).ok();
+            items.push(WorkspaceItem { path: path.clone(), kind: "Проект".into(), size: 0, modified: metadata.and_then(|meta| meta.modified().ok()) });
+            collect_workspace_files(&path, "Проект", 0, &mut items);
+        }
+    }
+    collect_workspace_files(&paths.media.join("Recordings"), "Запись экрана", 0, &mut items);
+    collect_workspace_files(&paths.media.join("Audio"), "Аудиозапись", 0, &mut items);
+    items.sort_by(|a, b| b.modified.cmp(&a.modified));
+    items.truncate(60);
+    items
+}
+fn human_size(bytes: u64) -> String {
+    if bytes >= 1_073_741_824 { format!("{:.1} ГБ", bytes as f64 / 1_073_741_824.0) }
+    else if bytes >= 1_048_576 { format!("{:.1} МБ", bytes as f64 / 1_048_576.0) }
+    else if bytes >= 1024 { format!("{:.0} КБ", bytes as f64 / 1024.0) }
+    else { format!("{bytes} Б") }
+}
+fn relative_time(time: Option<std::time::SystemTime>) -> String {
+    match time.and_then(|value| value.elapsed().ok()) {
+        Some(age) if age.as_secs() < 3600 => format!("{} мин назад", (age.as_secs() / 60).max(1)),
+        Some(age) if age.as_secs() < 86_400 => format!("{} ч назад", age.as_secs() / 3600),
+        Some(age) => format!("{} дн назад", age.as_secs() / 86_400),
+        None => "время неизвестно".into(),
+    }
+}
+#[derive(Clone, Default)]
+struct ToolStatus { name: String, package: String, available: bool }
+#[derive(Clone, Default)]
+struct SystemInfo { cpu: String, gpu: String, memory: String, disk: String, vaapi: String, wayland: String, pipewire: String, tools: Vec<ToolStatus> }
+impl SystemInfo {
+    fn collect() -> Self {
+        let cpu = fs::read_to_string("/proc/cpuinfo").ok().and_then(|text| text.lines().find_map(|line| {
+            if line.starts_with("model name") || line.starts_with("Model name") { line.split_once(':').map(|(_, value)| value.trim().to_string()) } else { None }
+        })).unwrap_or_else(|| "Не удалось определить процессор".into());
+        let gpu = Command::new("lspci").arg("-nn").output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).and_then(|text| text.lines().find(|line| line.contains("VGA compatible controller") || line.contains("3D controller") || line.contains("Display controller")).map(|line| line.split_once(": ").map(|(_, value)| value.to_string()).unwrap_or_else(|| line.to_string()))).unwrap_or_else(|| "Графический адаптер не определён".into());
+        let memory = fs::read_to_string("/proc/meminfo").ok().and_then(|text| text.lines().find_map(|line| line.strip_prefix("MemTotal:").and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok()))).map(|kb| format!("{} ГБ ОЗУ", (kb as f64 / 1_048_576.0).round())).unwrap_or_else(|| "Не удалось определить ОЗУ".into());
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let disk = Command::new("df").args(["-h", "--output=size,used,avail,pcent"]).arg(&home).output().ok().and_then(|output| String::from_utf8(output.stdout).ok()).and_then(|text| text.lines().nth(1).map(str::trim).map(str::to_string)).unwrap_or_else(|| "Не удалось определить диск".into());
+        let wayland = if std::env::var_os("WAYLAND_DISPLAY").is_some() { "Wayland активен" } else { "Wayland не обнаружен" }.to_string();
+        let pipewire = if command_exists("pactl") && Command::new("pactl").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success()) { "PipeWire / PulseAudio активен" } else { "PipeWire не обнаружен" }.to_string();
+        let vaapi = if Path::new("/dev/dri/renderD128").exists() {
+            if command_exists("vainfo") && Command::new("vainfo").args(["--display", "drm", "--device", "/dev/dri/renderD128"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success()) { "VA-API работает на /dev/dri/renderD128".to_string() }
+            else { "Устройство /dev/dri/renderD128 найдено; проверка VA-API не пройдена".to_string() }
+        } else { "Устройство VA-API не найдено".to_string() };
+        let tools = [("ffmpeg", "ffmpeg"), ("ffprobe", "ffmpeg"), ("wf-recorder", "wf-recorder"), ("pactl", "libpulse"), ("yt-dlp", "yt-dlp"), ("cargo", "rust"), ("gh", "github-cli")].into_iter().map(|(name, package)| ToolStatus { name: name.into(), package: package.into(), available: command_exists(name) }).collect();
+        Self { cpu, gpu, memory, disk, vaapi, wayland, pipewire, tools }
+    }
+}
+fn command_exists(name: &str) -> bool {
+    Command::new("sh").arg("-c").arg(format!("command -v {name} >/dev/null 2>&1")).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+fn brand_mark(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(27, 35, 55));
+    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(78, 112, 226)), egui::StrokeKind::Inside);
+    painter.line_segment([egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0), egui::pos2(rect.left() + 13.0, rect.top() + 7.0)], egui::Stroke::new(2.7, egui::Color32::from_rgb(110, 203, 255)));
+    painter.line_segment([egui::pos2(rect.left() + 13.0, rect.top() + 7.0), egui::pos2(rect.left() + 18.0, rect.bottom() - 7.0)], egui::Stroke::new(2.7, egui::Color32::from_rgb(150, 120, 255)));
+    painter.circle_filled(egui::pos2(rect.right() - 6.0, rect.top() + 6.0), 2.0, egui::Color32::from_rgb(111, 242, 208));
 }
 
 struct Nexora {
@@ -627,6 +773,10 @@ struct Nexora {
     search: String,
     notice: String,
     self_update: bool,
+    system_info: SystemInfo,
+    system_checked: bool,
+    workspace_cache: Vec<WorkspaceItem>,
+    workspace_scanned: bool,
 }
 impl Nexora {
     fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, paths: AppPaths) -> Self {
@@ -644,7 +794,7 @@ impl Nexora {
         cc.egui_ctx.set_fonts(fonts);
         let _ = jobs.send(Job::Scan);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false }
+        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false, system_info: SystemInfo::default(), system_checked: false, workspace_cache: Vec::new(), workspace_scanned: false }
     }
     fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
         if let Some(icon) = self.icons.get(&app.name) { return icon.clone(); }
@@ -664,17 +814,25 @@ impl Nexora {
         let short = repo.rsplit('/').next().unwrap_or("").to_string();
         if short.is_empty() { self.notice = "Введите ссылку на репозиторий GitHub".into(); return; }
         let url = if repo.starts_with("https://") { format!("{repo}.git") } else { format!("https://github.com/{repo}.git") };
-        let app = AppEntry { name: if self.add_name.trim().is_empty() { short.clone() } else { self.add_name.trim().into() }, repo: url, binary: if self.add_binary.trim().is_empty() { safe_folder(&short).to_lowercase() } else { self.add_binary.trim().into() } };
+        let binary = if self.add_binary.trim().is_empty() { safe_folder(&short).to_lowercase() } else { self.add_binary.trim().to_string() };
+        if binary.is_empty() || !binary.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            self.notice = "Имя исполняемого файла может содержать только латинские буквы, цифры, дефис и подчёркивание".into(); return;
+        }
+        let name = if self.add_name.trim().is_empty() { short.clone() } else { self.add_name.trim().to_string() };
+        let name = name.chars().filter(|c| !c.is_control()).collect::<String>();
+        if name.trim().is_empty() { self.notice = "Введите название приложения".into(); return; }
+        let app = AppEntry { name, repo: url, binary };
         if self.settings.apps.iter().any(|item| item.repo == app.repo) { self.notice = "Это приложение уже есть в каталоге".into(); return; }
         self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths); let _ = self.jobs.send(Job::Install(app)); self.notice = "Установка приложения запущена".into(); self.page = 1;
     }
     fn filtered(&self, app: &AppEntry) -> bool {
-        self.search.is_empty() || app.name.to_lowercase().contains(&self.search.to_lowercase()) || description(&app.name).to_lowercase().contains(&self.search.to_lowercase())
+        let query = self.search.to_lowercase();
+        query.is_empty() || app.name.to_lowercase().contains(query.as_str()) || description(&app.name).to_lowercase().contains(query.as_str())
     }
     fn app_card(&mut self, ui: &mut egui::Ui, app: AppEntry) {
         let state = self.states.get(&app.name).cloned().unwrap_or_default();
         let texture = self.load_icon(ui.ctx(), &app);
-        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
+        let card_response = egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_min_height(174.0);
             ui.set_min_width(245.0);
             ui.horizontal(|ui| {
@@ -691,12 +849,13 @@ impl Nexora {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     let dots = ui.button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0));
                     dots.context_menu(|ui| {
-                        if ui.button(format!("{}  Пересобрать проект", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Сборка программы (cargo build --release)…".into(); let _ = self.jobs.send(Job::Build(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Открыть папку приложения", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.jobs.send(Job::OpenApp(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Запустить", egui_phosphor::regular::PLAY)).clicked() { let _ = self.jobs.send(Job::Launch(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); let _ = self.jobs.send(Job::CleanBuild(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.jobs.send(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.jobs.send(Job::OpenProject(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Журнал сборки (логи)", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
-                        if ui.button(format!("{}  Создать ярлык в меню Linux", egui_phosphor::regular::DESKTOP)).clicked() { let _ = self.jobs.send(Job::Shortcut(app.clone())); self.notice = "Ярлык добавлен в меню приложений Linux".into(); ui.close_menu(); }
-                        if ui.button(format!("{}  Удалить программу", egui_phosphor::regular::TRASH)).clicked() { let _ = self.jobs.send(Job::Remove(app.clone())); self.states.entry(app.name.clone()).or_default().busy = true; ui.close_menu(); }
+                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { let _ = self.jobs.send(Job::Shortcut(app.clone())); self.notice = "Ярлык добавлен на рабочий стол и в меню приложений".into(); ui.close_menu(); }
+                        if ui.button(format!("{}  Показать лог сборки", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
+                        if ui.button(format!("{}  Удалить программу", egui_phosphor::regular::TRASH)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); let _ = self.jobs.send(Job::Remove(app.clone())); ui.close_menu(); }
                     });
                 });
             });
@@ -704,9 +863,10 @@ impl Nexora {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("От Nexora · ").small().color(egui::Color32::from_rgb(145, 152, 165)));
                 if state.update { ui.label(egui::RichText::new("Обновление доступно").small().color(egui::Color32::from_rgb(248, 160, 69))); }
-                else if state.installed { ui.label(egui::RichText::new("Установленная версия 0.1.0").small().color(egui::Color32::from_rgb(104, 207, 144))); }
-                else { ui.label(egui::RichText::new("Доступная версия 0.1.0").small().color(egui::Color32::from_rgb(81, 195, 220))); }
+                else if state.installed { ui.label(egui::RichText::new("Установлена · v0.1.0").small().color(egui::Color32::from_rgb(104, 207, 144))); }
+                else { ui.label(egui::RichText::new("Готово к установке").small().color(egui::Color32::from_rgb(81, 195, 220))); }
             });
+            ui.label(egui::RichText::new(format!("{} · Коммит {}", if state.disk_size > 0 { human_size(state.disk_size) } else { "Размер неизвестен".into() }, if state.last_commit.is_empty() { "—" } else { state.last_commit.as_str() })).small().color(egui::Color32::from_rgb(125, 135, 153)));
             if state.busy { ui.add_space(6.0); ui.add(egui::ProgressBar::new(state.progress).animate(true).text(&state.status)); }
             if state.error {
                 ui.add_space(5.0);
@@ -731,6 +891,7 @@ impl Nexora {
             let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 63, 77))));
             if response.clicked() { if let Some(job) = job { let state = self.states.entry(app.name.clone()).or_default(); if matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_)) { state.busy = true; state.error = false; state.status = if matches!(&job, &Job::Install(_)) { "Клонирование…".into() } else { "Сборка программы (cargo build --release)…".into() }; } let _ = self.jobs.send(job); } }
         });
+        if card_response.response.hovered() { ui.painter().rect_stroke(card_response.response.rect, 10.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(71, 142, 231)), egui::StrokeKind::Inside); }
         ui.add_space(10.0);
     }
     fn app_grid(&mut self, ui: &mut egui::Ui, apps: Vec<AppEntry>) {
@@ -761,11 +922,104 @@ impl Nexora {
             if ui.add(egui::Button::new("Добавить и установить").fill(egui::Color32::from_rgb(45, 88, 154))).clicked() { self.add_app(); }
         });
     }
+    fn workspace_card(&mut self, ui: &mut egui::Ui, item: WorkspaceItem) {
+        let studio = self.settings.apps.iter().find(|app| app.name == "NexoraStudio").cloned();
+        let player = self.settings.apps.iter().find(|app| app.name == "NexoraPlay").cloned();
+        let title = item.path.file_name().and_then(|name| name.to_str()).unwrap_or("Файл").to_string();
+        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(13.0).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let glyph = if item.kind == "Аудиозапись" { egui_phosphor::regular::WAVEFORM } else if item.kind == "Запись экрана" { egui_phosphor::regular::VIDEO_CAMERA } else { egui_phosphor::regular::FOLDER_OPEN };
+                ui.label(egui::RichText::new(glyph).size(24.0).color(egui::Color32::from_rgb(107, 174, 247)));
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(title).strong().color(egui::Color32::from_rgb(237, 241, 249)));
+                    ui.label(egui::RichText::new(format!("{} · {} · {}", item.kind, human_size(item.size), relative_time(item.modified))).small().color(egui::Color32::from_rgb(147, 157, 176)));
+                });
+            });
+            ui.add_space(5.0);
+            ui.label(egui::RichText::new(item.path.display().to_string()).small().color(egui::Color32::from_rgb(107, 173, 196)));
+            ui.add_space(9.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(format!("{} Открыть в NexoraStudio", egui_phosphor::regular::FILM_REEL)).clicked() {
+                    if let Some(app) = studio.clone() {
+                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.jobs.send(Job::LaunchFile(app, item.path.clone())); }
+                        else { self.notice = "Сначала установите NexoraStudio".into(); }
+                    }
+                }
+                if ui.button(format!("{} Воспроизвести в NexoraPlay", egui_phosphor::regular::PLAY)).clicked() {
+                    if let Some(app) = player.clone() {
+                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.jobs.send(Job::LaunchFile(app, item.path.clone())); }
+                        else { self.notice = "Сначала установите NexoraPlay".into(); }
+                    }
+                }
+                if ui.button(format!("{} Показать в папке", egui_phosphor::regular::FOLDER_OPEN)).clicked() {
+                    let parent = if item.path.is_dir() { item.path.clone() } else { item.path.parent().unwrap_or(Path::new(".")).to_path_buf() };
+                    let _ = self.jobs.send(Job::OpenPath(parent));
+                }
+            });
+        });
+    }
+    fn workspace_page(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("МОИ ФАЙЛЫ И ПРОЕКТЫ").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
+            refresh = ui.button(format!("{} Обновить список", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked();
+        });
+        ui.label(egui::RichText::new("Проекты, записи экрана и аудиофайлы из рабочего пространства Nexora.").small().color(egui::Color32::from_rgb(145, 155, 173)));
+        ui.add_space(10.0);
+        if refresh || !self.workspace_scanned { self.workspace_cache = workspace_items(&self.paths); self.workspace_scanned = true; }
+        if refresh { self.notice = "Список файлов обновлён".into(); }
+        let mut items = self.workspace_cache.clone();
+        if !self.search.trim().is_empty() {
+            let query = self.search.to_lowercase();
+            items.retain(|item| item.path.to_string_lossy().to_lowercase().contains(query.as_str()));
+        }
+        if items.is_empty() { ui.label(egui::RichText::new("Пока нет проектов или записей. Файлы появятся в ~/Nexora/Projects и ~/Nexora/Media.").color(egui::Color32::GRAY)); }
+        let columns = ((ui.available_width() / 360.0).floor() as usize).clamp(1, 4);
+        ui.columns(columns, |uis| { for (index, item) in items.into_iter().enumerate() { self.workspace_card(&mut uis[index % columns], item); } });
+    }
+    fn system_page(&mut self, ui: &mut egui::Ui) {
+        if !self.system_checked { self.system_info = SystemInfo::collect(); self.system_checked = true; }
+        ui.add_space(10.0);
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("СИСТЕМА CACHYOS").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
+            refresh = ui.button(format!("{} Проверить систему", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked();
+        });
+        if refresh { self.system_info = SystemInfo::collect(); self.notice = "Диагностика системы обновлена".into(); }
+        ui.add_space(9.0);
+        egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
+            ui.label(egui::RichText::new(format!("Процессор: {}", self.system_info.cpu)).strong());
+            ui.label(format!("Графика: {}", self.system_info.gpu));
+            ui.add_space(4.0);
+            ui.label(format!("{} · Диск: {}", self.system_info.memory, self.system_info.disk));
+            ui.label(format!("{} · {} · {}", self.system_info.vaapi, self.system_info.wayland, self.system_info.pipewire));
+        });
+        ui.add_space(12.0);
+        let query = self.search.to_lowercase();
+        let tools: Vec<ToolStatus> = self.system_info.tools.iter().filter(|tool| query.is_empty() || tool.name.contains(query.as_str()) || tool.package.contains(query.as_str())).cloned().collect();
+        Self::section_title(ui, "СИСТЕМНЫЕ ЗАВИСИМОСТИ", tools.len());
+        let columns = 2;
+        ui.columns(columns, |uis| {
+            for (index, tool) in tools.into_iter().enumerate() {
+                egui::Frame::group(uis[index % columns].style()).fill(egui::Color32::from_rgb(21, 25, 34)).inner_margin(10.0).show(&mut uis[index % columns], |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon, color, state) = if tool.available { (egui_phosphor::regular::CHECK_CIRCLE, egui::Color32::from_rgb(88, 207, 142), "Установлено") } else { (egui_phosphor::regular::WARNING_CIRCLE, egui::Color32::from_rgb(242, 166, 76), "Не установлено") };
+                        ui.label(egui::RichText::new(icon).size(20.0).color(color));
+                        ui.vertical(|ui| { ui.label(egui::RichText::new(&tool.name).strong()); ui.label(egui::RichText::new(format!("{} · {state}", tool.package)).small().color(color)); });
+                        if !tool.available && ui.button("Установить").clicked() { let _ = self.jobs.send(Job::InstallPackage(tool.package.clone())); }
+                    });
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Установка пакетов выполняется через системное подтверждение pkexec и pacman.").small().color(egui::Color32::GRAY));
+    }
     fn architecture_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(16.0);
         ui.label(egui::RichText::new("АРХИТЕКТУРА NEXORA").size(13.0).strong().color(egui::Color32::from_rgb(156, 167, 186)));
         ui.add_space(12.0);
-        let entries = [("Apps", &self.paths.apps, "Исходный код установленных приложений"), ("Bin", &self.paths.bin, "Быстрые исполняемые файлы релизных сборок"), ("Projects", &self.paths.projects, "Проекты пользователя для приложений Nexora"), ("Config", &self.paths.config, "Реестр приложений и настройки Nexora"), ("Logs", &self.paths.logs, "Журналы сборок и обновлений")];
+        let entries = [("Apps", &self.paths.apps, "Исходный код установленных приложений"), ("Bin", &self.paths.bin, "Быстрые исполняемые файлы релизных сборок"), ("Projects", &self.paths.projects, "Проекты пользователя для приложений Nexora"), ("Media", &self.paths.media, "Записи экрана и звука"), ("Config", &self.paths.config, "Реестр приложений и настройки Nexora"), ("Logs", &self.paths.logs, "Журналы сборок и обновлений")];
         for (name, path, explanation) in entries {
             egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(9.0).inner_margin(14.0).show(ui, |ui| {
                 ui.horizontal(|ui| { ui.label(egui::RichText::new(egui_phosphor::regular::FOLDER_OPEN).size(21.0).color(egui::Color32::from_rgb(91, 160, 230))); ui.vertical(|ui| { ui.label(egui::RichText::new(name).strong()); ui.label(egui::RichText::new(explanation).small().color(egui::Color32::GRAY)); ui.label(egui::RichText::new(path.display().to_string()).small().monospace().color(egui::Color32::from_rgb(109, 183, 202))); }); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Открыть").clicked() { let _ = Command::new("xdg-open").arg(path).spawn(); } }); });
@@ -818,6 +1072,7 @@ impl eframe::App for Nexora {
                     self.notice = status; let _ = self.jobs.send(Job::Scan);
                 }
                 Event::SelfUpdate(update) => self.self_update = update,
+                Event::Notice(message) => self.notice = message,
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) { ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("search_apps"))); }
@@ -825,9 +1080,10 @@ impl eframe::App for Nexora {
         egui::TopBottomPanel::top("artcraft_header").frame(egui::Frame::new().fill(egui::Color32::from_rgb(14, 16, 21)).inner_margin(egui::Margin::symmetric(16, 9))).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.horizontal(|ui| {
+                    brand_mark(ui);
                     ui.label(egui::RichText::new("NEXORA").size(21.0).strong().color(egui::Color32::from_rgb(227, 232, 246)));
                     ui.add_space(12.0);
-                    let tabs = [(0, "Установленные"), (1, "Каталог (не установленные)"), (2, "Обновления"), (3, "Архитектура файлов"), (4, "+ GitHub")];
+                    let tabs = [(0, "Приложения"), (1, "Установленные"), (2, "Обновления"), (3, "Мои файлы и проекты"), (4, "Система CachyOS"), (5, "GitHub")];
                     for (page, title) in tabs {
                         let count = if page == 2 { self.states.values().filter(|state| state.update).count() } else { 0 };
                         let label = if page == 2 { format!("{title}  {count}") } else { title.to_string() };
@@ -838,17 +1094,24 @@ impl eframe::App for Nexora {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS).size(16.0).color(egui::Color32::from_rgb(150, 158, 174)));
-                    let search = egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("search_apps")).hint_text("Поиск приложений…  Ctrl+K").desired_width(270.0).margin(egui::Margin::symmetric(9, 6));
+                    let search = egui::TextEdit::singleline(&mut self.search).id(egui::Id::new("search_apps")).hint_text("Поиск программ, проектов и инструментов… (Ctrl+K)").desired_width(270.0).margin(egui::Margin::symmetric(9, 6));
                     ui.add(search);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки").clicked() { self.page = 5; }
+                    if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки").clicked() { self.page = 6; }
+                    let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update)).cloned().collect::<Vec<_>>();
+                    let updates = pending_updates.len();
+                    if ui.button(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77)).clicked() {
+                        for app in pending_updates {
+                            let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
+                            let _ = self.jobs.send(Job::Update(app));
+                        }
+                    }
+                    ui.label(egui::RichText::new(format!("{} {} сек", egui_phosphor::regular::ARROW_CLOCKWISE, self.settings.auto_check_seconds)).small().color(egui::Color32::from_rgb(126, 190, 157)));
+                    ui.button(egui::RichText::new(format!("{} {updates}", egui_phosphor::regular::BELL)).size(14.0)).on_hover_text(format!("Доступно обновлений: {updates}"));
                     if self.self_update {
-                        if ui.button(egui::RichText::new("Обновить Nexora").color(egui::Color32::from_rgb(247, 165, 70))).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
-                    } else if ui.button(egui::RichText::new(egui_phosphor::regular::ARROW_CLOCKWISE).size(17.0)).on_hover_text("Проверить обновление Nexora").clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
-                    let updates = self.states.values().filter(|state| state.update).count();
-                    ui.button(egui::RichText::new(egui_phosphor::regular::BELL).size(17.0)).on_hover_text(format!("Доступно обновлений: {updates}"));
-                    ui.label(egui::RichText::new(format!("Проверка каждые {} сек", self.settings.auto_check_seconds)).small().color(egui::Color32::from_rgb(126, 190, 157)));
+                        if ui.button(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38)).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
+                    } else if ui.button(format!("{} Проверить Nexora", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
                 });
             });
         });
@@ -867,16 +1130,16 @@ impl eframe::App for Nexora {
                 match self.page {
                     0 => {
                         Self::section_title(ui, "УСТАНОВЛЕННЫЕ ПРОГРАММЫ", installed.len());
-                        if installed.is_empty() { ui.label(egui::RichText::new("Установленные приложения появятся здесь.").color(egui::Color32::GRAY)); }
                         self.app_grid(ui, installed);
                         ui.add_space(14.0);
                         Self::section_title(ui, "ДОСТУПНЫЕ ДЛЯ УСТАНОВКИ", available.len());
                         self.app_grid(ui, available);
                     }
-                    1 => { Self::section_title(ui, "ДОСТУПНЫЕ ДЛЯ УСТАНОВКИ", available.len()); self.app_grid(ui, available); }
+                    1 => { Self::section_title(ui, "УСТАНОВЛЕННЫЕ ПРОГРАММЫ", installed.len()); self.app_grid(ui, installed); }
                     2 => { Self::section_title(ui, "ОБНОВЛЕНИЯ GITHUB", updates.len()); if updates.is_empty() { ui.label(egui::RichText::new("Новых версий пока нет.").color(egui::Color32::GRAY)); } self.app_grid(ui, updates); }
-                    3 => self.architecture_page(ui),
-                    4 => self.add_page(ui),
+                    3 => self.workspace_page(ui),
+                    4 => self.system_page(ui),
+                    5 => self.add_page(ui),
                     _ => self.settings_page(ui),
                 }
             });
