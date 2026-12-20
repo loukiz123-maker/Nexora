@@ -371,6 +371,7 @@ fn repo_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let mut candidates: Vec<PathBuf> = exe.ancestors().map(Path::to_path_buf).collect();
     if let Ok(cwd) = std::env::current_dir() { candidates.extend(cwd.ancestors().map(Path::to_path_buf)); }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     candidates.into_iter().find(|p| p.join(".git").exists())
 }
 fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, update_cache: &mut HashMap<String, bool>, check_remote: bool, shutdown: &AtomicBool) {
@@ -1474,8 +1475,17 @@ fn main() -> eframe::Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = shutdown.clone();
     thread::Builder::new().name("nexora-worker".into()).spawn(move || worker(jobs_rx, events_tx, worker_paths, worker_shutdown)).expect("Не удалось запустить обработчик приложений");
+    let icon_image = image::load_from_memory(include_bytes!("../assets/icon.png"))
+        .expect("Не удалось загрузить значок Nexora").to_rgba8();
+    let (icon_width, icon_height) = icon_image.dimensions();
+    let window_icon = egui::IconData { rgba: icon_image.into_raw(), width: icon_width, height: icon_height };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1460.0, 900.0]).with_min_inner_size([1060.0, 680.0]).with_title("Nexora"),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1460.0, 900.0])
+            .with_min_inner_size([1060.0, 680.0])
+            .with_title("Nexora")
+            .with_app_id("nexora")
+            .with_icon(Arc::new(window_icon)),
         ..Default::default()
     };
     eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, paths, shutdown)))))

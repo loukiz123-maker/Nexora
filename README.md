@@ -19,4 +19,34 @@ cargo build --release
 ./install-app.sh
 ```
 
+## Проверка установки в KDE Plasma на CachyOS
+
+1. Установите инструменты сборки и проверки ярлыка, если их ещё нет:
+
+   ```sh
+   sudo pacman -S --needed rust cargo desktop-file-utils
+   ```
+
+2. В каталоге исходников соберите и установите приложение:
+
+   ```sh
+   cargo build --release
+   ./install-app.sh
+   ```
+
+   Скрипт устанавливает исполняемый файл в `~/.local/bin/nexora`, значок в тему `hicolor` и ярлык `~/.local/share/applications/nexora.desktop`.
+
+3. Проверьте сессию, ярлык и наличие исполняемого файла:
+
+   ```sh
+   echo "$XDG_SESSION_TYPE"   # для этой проверки ожидается wayland
+   desktop-file-validate ~/.local/share/applications/nexora.desktop
+   test -x ~/.local/bin/nexora && echo "Исполняемый файл установлен"
+   grep -E '^(Exec|Icon|StartupWMClass)=' ~/.local/share/applications/nexora.desktop
+   ```
+
+4. Запустите Nexora из меню приложений, а не из терминала. Проверьте, что приложение открывается без терминального окна и в панели задач/переключателе окон отображается значок Nexora. Закройте его и проверьте запуск командой `~/.local/bin/nexora`, если понадобится диагностика.
+
+В Wayland сопоставление окна с записью меню выполняется по `app_id`; в Nexora он равен `nexora`, как и имя файла `nexora.desktop`. Wayland не предоставляет обычного протокола для задания отдельной иконки самого окна, поэтому Plasma должна брать значок окна и панели из совпавшей записи desktop-файла. Вызов иконки окна также настроен для оконных систем, которые поддерживают эту возможность.
+
 Реестр приложений хранится в `~/Nexora/Config/apps.json`, настройки — в `~/Nexora/Config/settings.json`. Для проверки обновлений требуется Git и доступ к GitHub; для установки и сборки приложений необходим Rust/Cargo.
