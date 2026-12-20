@@ -17,7 +17,21 @@ const STUDIO_FALLBACK_REPO: &str = "https://github.com/loukiz123-maker/KadrixStu
 const RUSTSTUDIO_REPO: &str = "https://github.com/loukiz123-maker/RUSTSTUDIO-IDE.git";
 const RUSTSTUDIO_BRANCH: &str = "arena/c73f8233-ruststudio-ide";
 const RUSTSTUDIO_BINARY: &str = "ruststudio";
-const RUSTSTUDIO_ICON: &[u8] = include_bytes!("../assets/ruststudio-icon.png");
+const RUSTSTUDIO_ICON: &[u8] = include_bytes!("../assets/icons/ruststudio-ide.png");
+fn bundled_icon_bytes(app: &AppEntry) -> Option<&'static [u8]> {
+    match app.name.as_str() {
+        "NexoraStudio" => Some(&include_bytes!("../assets/icons/nexora-studio.png")[..]),
+        "NexoraRec" => Some(&include_bytes!("../assets/icons/nexora-rec.png")[..]),
+        "NexoraFX" => Some(&include_bytes!("../assets/icons/nexora-fx.png")[..]),
+        "NexoraPlay" => Some(&include_bytes!("../assets/icons/nexora-play.png")[..]),
+        "NexoraMusic" => Some(&include_bytes!("../assets/icons/nexora-music.png")[..]),
+        "NexoraShot" => Some(&include_bytes!("../assets/icons/nexora-shot.png")[..]),
+        "NexoraGrab" => Some(&include_bytes!("../assets/icons/nexora-grab.png")[..]),
+        "NexoraConvert" => Some(&include_bytes!("../assets/icons/nexora-convert.png")[..]),
+        "RUSTSTUDIO-IDE" => Some(RUSTSTUDIO_ICON),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AppEntry {
@@ -952,9 +966,9 @@ fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
     let icon = icon_dir.join(format!("{stem}.png"));
     let app_icon = paths.app(app).join("assets/icon.png");
     let fallback_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
-    if pinned_branch(app).is_some() {
-        image::load_from_memory(RUSTSTUDIO_ICON).map_err(|error| format!("Встроенный значок RustStudio повреждён: {error}"))?;
-        fs::write(&icon, RUSTSTUDIO_ICON).map_err(|error| format!("Не удалось установить значок RustStudio: {error}"))?;
+    if let Some(icon_bytes) = bundled_icon_bytes(app) {
+        image::load_from_memory(icon_bytes).map_err(|error| format!("Встроенный значок {} повреждён: {error}", app.name))?;
+        fs::write(&icon, icon_bytes).map_err(|error| format!("Не удалось установить значок {}: {error}", app.name))?;
     } else {
         let source_icon = if image::open(&app_icon).is_ok() { app_icon } else { fallback_icon };
         if image::open(&source_icon).is_err() { return Err("Не найден корректный PNG-значок приложения или Nexora".into()); }
@@ -1738,8 +1752,8 @@ impl Nexora {
     fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
         if let Some(icon) = self.icons.get(&app.name) { return icon.clone(); }
         let path = self.paths.app(app).join("assets/icon.png");
-        let image = if pinned_branch(app).is_some() {
-            image::load_from_memory(RUSTSTUDIO_ICON).ok()
+        let image = if let Some(bytes) = bundled_icon_bytes(app) {
+            image::load_from_memory(bytes).ok()
         } else {
             fs::metadata(&path).ok().filter(|metadata| metadata.len() <= 8 * 1024 * 1024)
                 .and_then(|_| image::image_dimensions(&path).ok())
@@ -2359,7 +2373,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{description, explain_git_fetch_error, is_executable_file, redact_git_credentials, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
+    use super::{bundled_icon_bytes, description, explain_git_fetch_error, is_executable_file, redact_git_credentials, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
     #[test]
@@ -2413,6 +2427,18 @@ mod tests {
     #[test]
     fn ruststudio_icon_is_embedded_as_a_valid_image() {
         assert!(image::load_from_memory(RUSTSTUDIO_ICON).is_ok());
+    }
+
+    #[test]
+    fn every_catalog_program_has_a_distinct_square_icon() {
+        let apps = Settings::default().apps;
+        let icons = apps.iter().map(|app| {
+            let bytes = bundled_icon_bytes(app).expect("catalog program should have a built-in icon");
+            let image = image::load_from_memory(bytes).expect("built-in icon should be a valid image");
+            assert_eq!((image.width(), image.height()), (512, 512));
+            bytes
+        }).collect::<Vec<_>>();
+        assert!(icons.windows(2).all(|pair| pair[0] != pair[1]));
     }
 
     #[cfg(unix)]
