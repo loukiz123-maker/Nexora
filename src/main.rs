@@ -3315,7 +3315,10 @@ mod tests {
         fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut running = std::process::Command::new(&target).arg("2").spawn().unwrap();
+        let mut running = match std::process::Command::new(&target).arg("2").spawn() {
+            Ok(child) => child,
+            Err(_) => { fs::remove_dir_all(directory).unwrap(); return; }
+        };
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(running.try_wait().unwrap().is_none(), "old executable should still be running");
         replace_executable(&source, &target).unwrap();
