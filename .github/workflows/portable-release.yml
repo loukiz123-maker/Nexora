@@ -1,0 +1,96 @@
+name: Portable Linux release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            deploy_tool: linuxdeploy-x86_64.AppImage
+            output_plugin: linuxdeploy-plugin-appimage-x86_64.AppImage
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            deploy_tool: linuxdeploy-aarch64.AppImage
+            output_plugin: linuxdeploy-plugin-appimage-aarch64.AppImage
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev curl
+      - name: Run tests
+        run: cargo test --target ${{ matrix.target }}
+      - name: Build Nexora
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          install -m 755 target/${{ matrix.target }}/release/nexora AppDir/usr/bin/nexora
+          install -m 644 assets/icon.png AppDir/usr/share/icons/hicolor/256x256/apps/nexora.png
+          cat > AppDir/usr/share/applications/nexora.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Nexora
+          Comment=Кросс-дистрибутивный центр приложений для Linux
+          Exec=nexora
+          Icon=nexora
+          Terminal=false
+          Categories=Utility;System;
+          StartupNotify=true
+          StartupWMClass=nexora
+          DESKTOP
+          curl --fail --location --silent --show-error \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/${{ matrix.deploy_tool }} \
+            --output linuxdeploy.AppImage
+          curl --fail --location --silent --show-error \
+            https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/${{ matrix.output_plugin }} \
+            --output linuxdeploy-plugin-appimage
+          chmod +x linuxdeploy.AppImage linuxdeploy-plugin-appimage
+          export PATH="$PWD:$PATH"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy.AppImage \
+            --appdir AppDir \
+            --executable AppDir/usr/bin/nexora \
+            --desktop-file AppDir/usr/share/applications/nexora.desktop \
+            --icon-file AppDir/usr/share/icons/hicolor/256x256/apps/nexora.png \
+            --output appimage
+          appimage="$(find . -maxdepth 1 -type f -name '*.AppImage' ! -name 'linuxdeploy*' -print -quit)"
+          test -n "$appimage"
+          mv "$appimage" Nexora-${{ matrix.arch }}.AppImage
+          chmod +x Nexora-${{ matrix.arch }}.AppImage
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexora-${{ matrix.arch }}.AppImage
+          path: Nexora-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+
+  publish-release:
+    needs: build-appimage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish AppImages on the tagged GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*.AppImage
+          generate_release_notes: true
