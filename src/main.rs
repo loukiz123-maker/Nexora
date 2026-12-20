@@ -1,12 +1,13 @@
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
     thread,
     time::Duration,
 };
@@ -31,7 +32,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            auto_check_seconds: 15,
+            auto_check_seconds: 900,
             native_cpu: true,
             apps: vec![
                 AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() },
@@ -153,6 +154,8 @@ enum Job {
     LaunchFile(AppEntry, PathBuf),
     OpenPath(PathBuf),
     InstallPackage(String),
+    ScanWorkspace,
+    CheckSystem,
     OpenApp(AppEntry),
     OpenProject(AppEntry),
     Shortcut(AppEntry),
@@ -163,7 +166,11 @@ enum Event {
     Log(String, String),
     Progress(String, f32, String),
     Finished(String, bool, String),
-    SelfUpdate(bool),
+    SelfUpdateChecked(bool),
+    SelfUpdateCompleted(bool),
+    WorkspaceScanned(Vec<WorkspaceItem>),
+    SystemChecked(SystemInfo),
+    PackageFinished(String, bool),
     Notice(String),
 }
 
@@ -178,7 +185,7 @@ fn load_settings(paths: &AppPaths) -> Settings {
     let mut settings = Settings::default();
     if let Ok(data) = fs::read_to_string(preferences_config(paths)) {
         if let Ok(saved) = serde_json::from_str::<Settings>(&data) {
-            settings.auto_check_seconds = saved.auto_check_seconds.max(5);
+            settings.auto_check_seconds = saved.auto_check_seconds.clamp(300, 3600);
             settings.native_cpu = saved.native_cpu;
         }
     }
@@ -211,18 +218,48 @@ fn save_settings(settings: &Settings, paths: &AppPaths) {
     let prefs = Preferences { auto_check_seconds: settings.auto_check_seconds, native_cpu: settings.native_cpu };
     if let Ok(data) = serde_json::to_string_pretty(&prefs) { let _ = fs::write(preferences_config(paths), data); }
 }
+fn spawn_reaped(mut command: Command) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    thread::spawn(move || { let _ = child.wait(); });
+    Ok(())
+}
 fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if program == "git" {
+        cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_HTTP_LOW_SPEED_LIMIT", "1000").env("GIT_HTTP_LOW_SPEED_TIME", "30");
+    }
     if let Some(dir) = cwd { cmd.current_dir(dir); }
     let output = cmd.output().map_err(|e| format!("Не удалось запустить процесс: {e}"))?;
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if output.status.success() { Ok(text) } else { Err(text) }
 }
-fn fetch_all_branches(path: &Path) -> Result<(), String> {
-    run_cmd("git", &["fetch", "--all", "--prune"], Some(path))?;
-    run_cmd("git", &["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"], Some(path))?;
-    Ok(())
+fn fetch_all_branches(path: &Path, shutdown: &AtomicBool) -> Result<(), String> {
+    if shutdown.load(Ordering::Acquire) { return Err("Проверка отменена при закрытии Nexora".into()); }
+    let mut command = Command::new("git");
+    command.args(["fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"])
+        .current_dir(path).env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000").env("GIT_HTTP_LOW_SPEED_TIME", "30")
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)] {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| format!("Не удалось запустить git fetch: {error}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        if shutdown.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(90) {
+            terminate_child_tree(&mut child);
+            let _ = child.wait();
+            return Err(if shutdown.load(Ordering::Acquire) { "Проверка отменена при закрытии Nexora" } else { "Истекло время ожидания git fetch" }.into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("git fetch завершился с кодом {}", status.code().unwrap_or(-1))),
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => { terminate_child_tree(&mut child); let _ = child.wait(); return Err(format!("Не удалось дождаться git fetch: {error}")); }
+        }
+    }
 }
 fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
     let refs = run_cmd("git", &["branch", "-r", "--sort=-committerdate"], Some(path))?;
@@ -236,43 +273,98 @@ fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
     }
     Err("В удалённых ветках origin не найден Cargo.toml".into())
 }
-fn checkout_latest_cargo_branch(path: &Path) -> Result<(String, String), String> {
-    fetch_all_branches(path)?;
+fn checkout_latest_cargo_branch(path: &Path, shutdown: &AtomicBool) -> Result<(String, String), String> {
+    fetch_all_branches(path, shutdown)?;
     let (remote_ref, revision) = latest_remote_cargo_branch(path)?;
     let dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], Some(path))?;
     if !dirty.trim().is_empty() { return Err("Есть локальные изменения; переключение ветки отменено".into()); }
     run_cmd("git", &["checkout", "-B", "main", remote_ref.as_str()], Some(path))?;
     Ok((remote_ref, revision))
 }
-fn send_log(events: &Sender<Event>, paths: &AppPaths, app: &str, line: String) {
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+fn send_log_batch(events: &Sender<Event>, paths: &AppPaths, app: &str, lines: Vec<String>) {
+    if lines.is_empty() { return; }
     let log = paths.logs.join(safe_folder(app)).join("build.log");
     if let Some(parent) = log.parent() { let _ = fs::create_dir_all(parent); }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log) { let _ = writeln!(file, "{line}"); }
-    let _ = events.send(Event::Log(app.to_string(), line));
+    let lines: Vec<String> = lines.into_iter().map(|mut line| {
+        if line.len() > MAX_LOG_LINE_BYTES {
+            let mut end = MAX_LOG_LINE_BYTES;
+            while !line.is_char_boundary(end) { end -= 1; }
+            line.truncate(end);
+            line.push_str(" … [строка сокращена]");
+        }
+        line
+    }).collect();
+    let mut data = lines.join("\n");
+    data.push('\n');
+    if fs::metadata(&log).map(|meta| meta.len().saturating_add(data.len() as u64) > MAX_LOG_FILE_BYTES).unwrap_or(false) {
+        let backup = log.with_extension("log.1");
+        let _ = fs::remove_file(&backup);
+        if fs::rename(&log, &backup).is_err() { let _ = OpenOptions::new().write(true).truncate(true).open(&log); }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log) { let _ = file.write_all(data.as_bytes()); }
+    for line in lines { let _ = events.try_send(Event::Log(app.to_string(), line)); }
 }
-fn stream_command(mut command: Command, app: &str, paths: &AppPaths, events: &Sender<Event>, label: &str) -> Result<(), String> {
+fn send_log(events: &Sender<Event>, paths: &AppPaths, app: &str, line: String) {
+    send_log_batch(events, paths, app, vec![line]);
+}
+fn terminate_child_tree(child: &mut Child) {
+    #[cfg(unix)] {
+        let group = format!("-{}", child.id());
+        let terminated = Command::new("kill").args(["-TERM", "--", group.as_str()]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        if !terminated { let _ = child.kill(); }
+        thread::sleep(Duration::from_millis(100));
+        let killed = Command::new("kill").args(["-KILL", "--", group.as_str()]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        if !killed { let _ = child.kill(); }
+    }
+    #[cfg(not(unix))]
+    { let _ = child.kill(); }
+}
+fn stream_command(mut command: Command, app: &str, paths: &AppPaths, events: &Sender<Event>, label: &str, shutdown: &AtomicBool) -> Result<(), String> {
+    if shutdown.load(Ordering::Acquire) { return Err("Операция отменена при закрытии Nexora".into()); }
+    #[cfg(unix)] {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("Не удалось запустить процесс: {e}"))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
     let streams: Vec<Box<dyn Read + Send>> = [stdout.map(|s| Box::new(s) as Box<dyn Read + Send>), stderr.map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten().collect();
+    let mut readers = Vec::new();
     for stream in streams {
         let sender = tx.clone();
-        thread::spawn(move || {
+        readers.push(thread::spawn(move || {
             let mut reader = stream;
             let mut buffer = [0u8; 2048];
             loop { match reader.read(&mut buffer) { Ok(0) | Err(_) => break, Ok(count) => if sender.send(String::from_utf8_lossy(&buffer[..count]).into_owned()).is_err() { break; } } }
-        });
+        }));
     }
     drop(tx);
     let mut chunks = 0usize;
-    for chunk in rx {
-        chunks += 1;
-        for line in chunk.lines() { send_log(events, paths, app, line.to_string()); }
-        let fraction: f32 = (0.18_f32 + chunks as f32 / (chunks as f32 + 16.0_f32) * 0.72_f32).min(0.9_f32);
-        let _ = events.send(Event::Progress(app.to_string(), fraction, label.to_string()));
+    let mut cancelled = false;
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            cancelled = true;
+            terminate_child_tree(&mut child);
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => {
+                chunks += 1;
+                send_log_batch(events, paths, app, chunk.lines().map(str::to_string).collect());
+                let fraction: f32 = (0.18_f32 + chunks as f32 / (chunks as f32 + 16.0_f32) * 0.72_f32).min(0.9_f32);
+                let _ = events.try_send(Event::Progress(app.to_string(), fraction, label.to_string()));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+    drop(rx);
+    for reader in readers { let _ = reader.join(); }
     let status = child.wait().map_err(|e| format!("Не удалось дождаться завершения процесса: {e}"))?;
+    if cancelled { return Err("Операция остановлена при закрытии Nexora".into()); }
     if status.success() { Ok(()) } else { Err(format!("Процесс завершился с кодом {}", status.code().unwrap_or(-1))) }
 }
 fn repo_root() -> Option<PathBuf> {
@@ -281,34 +373,60 @@ fn repo_root() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() { candidates.extend(cwd.ancestors().map(Path::to_path_buf)); }
     candidates.into_iter().find(|p| p.join(".git").exists())
 }
-fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>) {
+fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, update_cache: &mut HashMap<String, bool>, check_remote: bool, shutdown: &AtomicBool) {
+    let active_names: HashSet<String> = settings.apps.iter().map(|app| app.name.clone()).collect();
+    update_cache.retain(|name, _| active_names.contains(name));
     let mut states = HashMap::new();
     for app in &settings.apps {
+        if shutdown.load(Ordering::Acquire) { break; }
         let path = paths.app(app);
         let binary = paths.launch_binary(app);
         let installed = is_executable_file(&binary);
         let mut state = AppState { installed, disk_size: fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0), ..Default::default() };
         if path.join(".git").exists() {
             state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&path)).ok().map(|value| value.trim().to_string()).unwrap_or_default();
-            let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
-            let latest = fetch_all_branches(&path).and_then(|_| latest_remote_cargo_branch(&path).map(|(_, revision)| revision)).ok();
-            state.update = matches!((head, latest), (Some(local), Some(remote)) if local.trim() != remote.trim());
+            if check_remote {
+                let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
+                let remote = fetch_all_branches(&path, shutdown).and_then(|_| latest_remote_cargo_branch(&path).map(|(_, revision)| revision)).ok();
+                if let (Some(local), Some(remote)) = (local, remote) {
+                    update_cache.insert(app.name.clone(), local.trim() != remote.trim());
+                }
+            }
+        } else if check_remote {
+            update_cache.insert(app.name.clone(), false);
         }
+        state.update = update_cache.get(&app.name).copied().unwrap_or(false);
         states.insert(app.name.clone(), state);
     }
     let _ = events.send(Event::Scanned(states));
-    if let Some(root) = repo_root() {
-        let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
-        let latest = fetch_all_branches(&root).and_then(|_| latest_remote_cargo_branch(&root).map(|(_, revision)| revision)).ok();
-        let _ = events.send(Event::SelfUpdate(matches!((head, latest), (Some(local), Some(remote)) if local.trim() != remote.trim())));
+    if check_remote && !shutdown.load(Ordering::Acquire) {
+        if let Some(root) = repo_root() {
+            let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
+            let remote = fetch_all_branches(&root, shutdown).and_then(|_| latest_remote_cargo_branch(&root).map(|(_, revision)| revision)).ok();
+            if let (Some(local), Some(remote)) = (local, remote) {
+                let _ = events.send(Event::SelfUpdateChecked(local.trim() != remote.trim()));
+            }
+        }
     }
 }
-fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths) {
+fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>) {
     let mut settings = load_settings(&paths);
-    loop {
-        match jobs.recv_timeout(Duration::from_secs(settings.auto_check_seconds.max(5))) {
-            Ok(Job::Scan) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => check_apps(&settings, &paths, &events),
-            Ok(job) => process_job(job, &mut settings, &paths, &events),
+    let mut update_cache = HashMap::new();
+    check_apps(&settings, &paths, &events, &mut update_cache, false, shutdown.as_ref());
+    let mut next_update_check = std::time::Instant::now();
+    while !shutdown.load(Ordering::Acquire) {
+        let wait = next_update_check.saturating_duration_since(std::time::Instant::now());
+        match jobs.recv_timeout(wait) {
+            Ok(Job::Scan) => check_apps(&settings, &paths, &events, &mut update_cache, false, shutdown.as_ref()),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                check_apps(&settings, &paths, &events, &mut update_cache, true, shutdown.as_ref());
+                next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600));
+            }
+            Ok(job) => {
+                let settings_changed = matches!(&job, Job::SaveSettings(_));
+                process_job(job, &mut settings, &paths, &events, shutdown.as_ref());
+                if settings_changed { next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600)); }
+            }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -459,13 +577,14 @@ fn copy_executable(source: &Path, target: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>) {
+fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>, shutdown: &AtomicBool) {
+    if shutdown.load(Ordering::Acquire) { return; }
     let source = paths.app(app);
     let _ = events.send(Event::Progress(app.name.clone(), 0.08, "Сборка программы (cargo build --release)…".into()));
     let mut command = Command::new("cargo");
     command.args(["build", "--release"]).current_dir(&source);
     if native { command.env("RUSTFLAGS", "-C target-cpu=native"); }
-    match stream_command(command, &app.name, paths, events, "Сборка программы (cargo build --release)…") {
+    match stream_command(command, &app.name, paths, events, "Сборка программы (cargo build --release)…", shutdown) {
         Ok(()) => {
             let Some(built) = find_built_binary(app, &source) else {
                 send_log(events, paths, &app.name, "Не удалось определить исполняемый файл в target/release".into());
@@ -497,7 +616,7 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
         Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Ошибка сборки. Подробности находятся в журнале".into())); }
     }
 }
-fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sender<Event>) {
+fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sender<Event>, shutdown: &AtomicBool) {
     match job {
         Job::Scan => {},
         Job::SaveSettings(new) => { *settings = new; save_settings(settings, paths); }
@@ -510,11 +629,11 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             let clone_from = |repository: &str| {
                 let mut command = Command::new("git");
                 command.arg("clone").arg("--progress").arg(repository).arg(&target);
-                stream_command(command, &app.name, paths, events, "Клонирование…")
+                stream_command(command, &app.name, paths, events, "Клонирование…", shutdown)
             };
             let clone_result = match clone_from(&app.repo) {
                 Ok(()) => Ok(()),
-                Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO => {
+                Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO && !shutdown.load(Ordering::Acquire) => {
                     send_log(events, paths, &app.name, format!("Основной репозиторий недоступен, проверяется прежний адрес: {primary_error}"));
                     if !target_existed { let _ = fs::remove_dir_all(&target); }
                     let fallback = clone_from(STUDIO_FALLBACK_REPO);
@@ -524,12 +643,12 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                 Err(error) => Err(error),
             };
             let checkout_result = match clone_result {
-                Ok(()) => match checkout_latest_cargo_branch(&target) {
+                Ok(()) => match checkout_latest_cargo_branch(&target, shutdown) {
                     Ok(selected) => Ok(selected),
-                    Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO => {
+                    Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO && !shutdown.load(Ordering::Acquire) => {
                         send_log(events, paths, &app.name, format!("В основном репозитории нет подходящей Cargo-ветки, проверяется прежний адрес: {primary_error}"));
                         if !target_existed { let _ = fs::remove_dir_all(&target); }
-                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target));
+                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target, shutdown));
                         if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
                         fallback
                     }
@@ -538,31 +657,31 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                 Err(error) => Err(error),
             };
             match checkout_result {
-                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Выбрана последняя ветка с Cargo.toml: {branch} ({revision})")); build_app(&app, paths, settings.native_cpu, events); }
+                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Выбрана последняя ветка с Cargo.toml: {branch} ({revision})")); build_app(&app, paths, settings.native_cpu, events, shutdown); }
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось загрузить проект или найти ветку с Cargo.toml".into())); }
             }
         }
         Job::Update(app) => {
             let source = paths.app(&app);
-            match checkout_latest_cargo_branch(&source) {
-                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events); }
+            match checkout_latest_cargo_branch(&source, shutdown) {
+                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events, shutdown); }
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось переключиться на последнюю ветку".into())); }
             }
         }
         Job::Build(app) => {
             let source = paths.app(&app);
             if !source.join("Cargo.toml").exists() {
-                match checkout_latest_cargo_branch(&source) {
+                match checkout_latest_cargo_branch(&source, shutdown) {
                     Ok((branch, revision)) => send_log(events, paths, &app.name, format!("Найдена ветка с Cargo.toml: {branch} ({revision})")),
                     Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось найти ветку с Cargo.toml".into())); return; }
                 }
             }
-            build_app(&app, paths, settings.native_cpu, events);
+build_app(&app, paths, settings.native_cpu, events, shutdown);
         }
         Job::CleanBuild(app) => {
             let source = paths.app(&app);
             match run_cmd("cargo", &["clean"], Some(&source)) {
-                Ok(output) => { for line in output.lines() { send_log(events, paths, &app.name, line.into()); } build_app(&app, paths, settings.native_cpu, events); }
+                Ok(output) => { for line in output.lines() { send_log(events, paths, &app.name, line.into()); } build_app(&app, paths, settings.native_cpu, events, shutdown); }
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось очистить предыдущую сборку".into())); }
             }
         }
@@ -583,27 +702,52 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             let binary = paths.launch_binary(&app);
             let project = paths.project(&app);
             let _ = fs::create_dir_all(&project);
-            match Command::new(&binary).current_dir(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                Ok(_) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Приложение открыто".into())); }
+            let mut command = Command::new(&binary);
+            command.current_dir(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            match spawn_reaped(command) {
+                Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Приложение открыто".into())); }
                 Err(e) => { let message = format!("Не удалось запустить программу: {e}"); send_log(events, paths, &app.name, format!("{} ({})", message, binary.display())); let _ = events.send(Event::Finished(app.name.clone(), false, message)); }
             }
         }
         Job::LaunchFile(app, file) => {
             let binary = paths.launch_binary(&app);
-            match Command::new(&binary).arg(&file).current_dir(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                Ok(_) => { let _ = events.send(Event::Notice(format!("Файл открыт в {}", app.name))); }
+            let mut command = Command::new(&binary);
+            command.arg(&file).current_dir(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            match spawn_reaped(command) {
+                Ok(()) => { let _ = events.send(Event::Notice(format!("Файл открыт в {}", app.name))); }
                 Err(error) => { let _ = events.send(Event::Notice(format!("Не удалось запустить {}: {error}", app.name))); }
             }
         }
-        Job::OpenPath(path) => { let _ = Command::new("xdg-open").arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
+        Job::OpenPath(path) => {
+            let mut command = Command::new("xdg-open");
+            command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = spawn_reaped(command);
+        }
+        Job::ScanWorkspace => { let _ = events.send(Event::WorkspaceScanned(workspace_items(paths))); }
+        Job::CheckSystem => { let _ = events.send(Event::SystemChecked(SystemInfo::collect())); }
         Job::InstallPackage(package) => {
             match Command::new("pkexec").arg("pacman").arg("-S").arg("--noconfirm").arg(&package).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                Ok(_) => { let _ = events.send(Event::Notice(format!("Запущена установка пакета {package}"))); }
-                Err(error) => { let _ = events.send(Event::Notice(format!("Не удалось запустить установку пакета: {error}"))); }
+                Ok(mut child) => {
+                    let _ = events.send(Event::Notice(format!("Устанавливается пакет {package}…")));
+                    let success = child.wait().is_ok_and(|status| status.success());
+                    let _ = events.send(Event::PackageFinished(package, success));
+                }
+                Err(error) => {
+                    let _ = events.send(Event::Notice(format!("Не удалось запустить установку пакета: {error}")));
+                    let _ = events.send(Event::PackageFinished(package, false));
+                }
             }
         }
-        Job::OpenApp(app) => { let _ = fs::create_dir_all(paths.app(&app)); let _ = Command::new("xdg-open").arg(paths.app(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
-        Job::OpenProject(app) => { let _ = fs::create_dir_all(paths.project(&app)); let _ = Command::new("xdg-open").arg(paths.project(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
+        Job::OpenApp(app) => {
+            let path = paths.app(&app); let _ = fs::create_dir_all(&path);
+            let mut command = Command::new("xdg-open"); command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = spawn_reaped(command);
+        }
+        Job::OpenProject(app) => {
+            let path = paths.project(&app); let _ = fs::create_dir_all(&path);
+            let mut command = Command::new("xdg-open"); command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let _ = spawn_reaped(command);
+        }
         Job::Shortcut(app) => {
             let message = match create_shortcut(&app, paths) {
                 Ok(()) => format!("Ярлык {} создан в меню приложений и запускает программу напрямую", app.name),
@@ -615,17 +759,19 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             if let Some(root) = repo_root() {
                 let result = (|| -> Result<(), String> {
                     let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
-                    let (branch, remote) = checkout_latest_cargo_branch(&root)?;
+                    let (branch, remote) = checkout_latest_cargo_branch(&root, shutdown)?;
                     if local.trim() == remote.trim() { return Err("Nexora уже актуальна".into()); }
                     let _ = events.send(Event::Log("Nexora".into(), format!("Выбрана последняя ветка: {branch}")));
-                    let status = Command::new("cargo").args(["build", "--release"]).current_dir(&root).status().map_err(|e| e.to_string())?;
-                    if !status.success() { return Err("Сборка Nexora завершилась с ошибкой".into()); }
+                    let mut command = Command::new("cargo");
+                    command.args(["build", "--release"]).current_dir(&root);
+                    stream_command(command, "Nexora", paths, events, "Сборка Nexora…", shutdown)?;
+                    if shutdown.load(Ordering::Acquire) { return Err("Обновление отменено при закрытии Nexora".into()); }
                     let executable = root.join("target/release/nexora");
                     Command::new(executable).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
                     std::process::exit(0);
                 })();
-                let _ = events.send(Event::SelfUpdate(matches!(result, Ok(()))));
-            } else { let _ = events.send(Event::SelfUpdate(false)); }
+                let _ = events.send(Event::SelfUpdateCompleted(matches!(result, Ok(()))));
+            } else { let _ = events.send(Event::SelfUpdateCompleted(false)); }
         }
     }
 }
@@ -756,14 +902,18 @@ struct WorkspaceItem { path: PathBuf, kind: String, size: u64, modified: Option<
 fn is_media_project_file(path: &Path) -> bool {
     matches!(path.extension().and_then(|value| value.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "wav" | "flac" | "mp3" | "ogg" | "m4a" | "nsp" | "nexora" | "kdenlive" | "mlt" | "prproj")
 }
-fn collect_workspace_files(root: &Path, kind: &str, depth: usize, result: &mut Vec<WorkspaceItem>) {
-    if depth > 3 { return; }
+const MAX_WORKSPACE_SCAN_ITEMS_PER_GROUP: usize = 500;
+const MAX_WORKSPACE_SCAN_VISITS_PER_GROUP: usize = 3500;
+fn collect_workspace_files(root: &Path, kind: &str, depth: usize, result: &mut Vec<WorkspaceItem>, visited: &mut usize) {
+    if depth > 3 || result.len() >= MAX_WORKSPACE_SCAN_ITEMS_PER_GROUP || *visited >= MAX_WORKSPACE_SCAN_VISITS_PER_GROUP { return; }
     let Ok(entries) = fs::read_dir(root) else { return; };
     for entry in entries.flatten() {
+        if result.len() >= MAX_WORKSPACE_SCAN_ITEMS_PER_GROUP || *visited >= MAX_WORKSPACE_SCAN_VISITS_PER_GROUP { break; }
+        *visited += 1;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue; };
         if name.starts_with('.') || matches!(name, "target" | "build" | "node_modules") { continue; }
-        if path.is_dir() { collect_workspace_files(&path, kind, depth + 1, result); }
+        if path.is_dir() { collect_workspace_files(&path, kind, depth + 1, result, visited); }
         else if path.is_file() && (kind != "Проект" || is_media_project_file(&path)) {
             let metadata = fs::metadata(&path).ok();
             result.push(WorkspaceItem { path, kind: kind.to_string(), size: metadata.as_ref().map(|meta| meta.len()).unwrap_or(0), modified: metadata.and_then(|meta| meta.modified().ok()) });
@@ -772,16 +922,27 @@ fn collect_workspace_files(root: &Path, kind: &str, depth: usize, result: &mut V
 }
 fn workspace_items(paths: &AppPaths) -> Vec<WorkspaceItem> {
     let mut items = Vec::new();
+    let mut projects = Vec::new();
+    let mut project_visits = 0usize;
     if let Ok(entries) = fs::read_dir(&paths.projects) {
-        for entry in entries.flatten().filter(|entry| entry.path().is_dir()) {
+        for entry in entries.flatten().take(MAX_WORKSPACE_SCAN_VISITS_PER_GROUP).filter(|entry| entry.path().is_dir()) {
+            if projects.len() >= MAX_WORKSPACE_SCAN_ITEMS_PER_GROUP || project_visits >= MAX_WORKSPACE_SCAN_VISITS_PER_GROUP { break; }
+            project_visits += 1;
             let path = entry.path();
             let metadata = fs::metadata(&path).ok();
-            items.push(WorkspaceItem { path: path.clone(), kind: "Проект".into(), size: 0, modified: metadata.and_then(|meta| meta.modified().ok()) });
-            collect_workspace_files(&path, "Проект", 0, &mut items);
+            projects.push(WorkspaceItem { path: path.clone(), kind: "Проект".into(), size: 0, modified: metadata.and_then(|meta| meta.modified().ok()) });
+            collect_workspace_files(&path, "Проект", 0, &mut projects, &mut project_visits);
         }
     }
-    collect_workspace_files(&paths.media.join("Recordings"), "Запись экрана", 0, &mut items);
-    collect_workspace_files(&paths.media.join("Audio"), "Аудиозапись", 0, &mut items);
+    let mut recordings = Vec::new();
+    let mut recording_visits = 0usize;
+    collect_workspace_files(&paths.media.join("Recordings"), "Запись экрана", 0, &mut recordings, &mut recording_visits);
+    let mut audio = Vec::new();
+    let mut audio_visits = 0usize;
+    collect_workspace_files(&paths.media.join("Audio"), "Аудиозапись", 0, &mut audio, &mut audio_visits);
+    items.extend(projects);
+    items.extend(recordings);
+    items.extend(audio);
     items.sort_by(|a, b| b.modified.cmp(&a.modified));
     items.truncate(60);
     items
@@ -843,7 +1004,9 @@ struct Nexora {
     jobs: Sender<Job>,
     events: Receiver<Event>,
     page: usize,
-    logs: HashMap<String, Vec<String>>,
+    logs: HashMap<String, VecDeque<String>>,
+    log_bytes: HashMap<String, usize>,
+    pending_packages: HashSet<String>,
     icons: HashMap<String, Option<egui::TextureHandle>>,
     show_logs: Option<String>,
     add_repo: String,
@@ -852,13 +1015,17 @@ struct Nexora {
     search: String,
     notice: String,
     self_update: bool,
+    self_update_busy: bool,
     system_info: SystemInfo,
     system_checked: bool,
+    system_check_pending: bool,
     workspace_cache: Vec<WorkspaceItem>,
     workspace_scanned: bool,
+    workspace_loading: bool,
+    shutdown: Arc<AtomicBool>,
 }
 impl Nexora {
-    fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, paths: AppPaths) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>) -> Self {
         let mut settings = load_settings(&paths);
         paths.ensure();
         for app in &settings.apps { let _ = fs::create_dir_all(paths.project(app)); }
@@ -871,18 +1038,31 @@ impl Nexora {
         }
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
-        let _ = jobs.send(Job::Scan);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false, system_info: SystemInfo::default(), system_checked: false, workspace_cache: Vec::new(), workspace_scanned: false }
+        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
+    }
+    fn enqueue_job(&mut self, job: Job) -> bool {
+        match self.jobs.try_send(job) {
+            Ok(()) => true,
+            Err(crossbeam_channel::TrySendError::Full(_)) => { self.notice = "Очередь фоновых задач заполнена; попробуйте позже".into(); false }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => { self.notice = "Фоновый обработчик уже остановлен".into(); false }
+        }
     }
     fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
         if let Some(icon) = self.icons.get(&app.name) { return icon.clone(); }
         let path = self.paths.app(app).join("assets/icon.png");
-        let decoded = image::open(path).ok().map(|image| {
-            let rgba = image.to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            ctx.load_texture(format!("icon:{}", app.name), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
-        });
+        let decoded = fs::metadata(&path).ok().filter(|metadata| metadata.len() <= 8 * 1024 * 1024)
+            .and_then(|_| image::image_dimensions(&path).ok())
+            .filter(|(width, height)| *width <= 2048 && *height <= 2048)
+            .and_then(|_| image::open(&path).ok())
+            .map(|image| {
+                let rgba = image.thumbnail(256, 256).to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                ctx.load_texture(format!("icon:{}", app.name), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+            });
+        if self.icons.len() >= 64 {
+            if let Some(oldest) = self.icons.keys().next().cloned() { self.icons.remove(&oldest); }
+        }
         self.icons.insert(app.name.clone(), decoded.clone());
         decoded
     }
@@ -903,7 +1083,9 @@ impl Nexora {
         let app = AppEntry { name, repo: url, binary };
         if self.settings.apps.iter().any(|item| item.repo == app.repo) { self.notice = "Это приложение уже есть в каталоге".into(); return; }
         if self.settings.apps.iter().any(|item| item.binary == app.binary) { self.notice = "Приложение с таким именем исполняемого файла уже добавлено".into(); return; }
-        self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths); let _ = self.jobs.send(Job::Install(app)); self.notice = "Установка приложения запущена".into(); self.page = 1;
+        self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths);
+        if self.enqueue_job(Job::Install(app)) { self.notice = "Установка приложения запущена".into(); }
+        self.page = 1;
     }
     fn filtered(&self, app: &AppEntry) -> bool {
         let query = self.search.to_lowercase();
@@ -929,13 +1111,13 @@ impl Nexora {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     let dots = ui.button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0));
                     dots.context_menu(|ui| {
-                        if ui.button(format!("{}  Запустить", egui_phosphor::regular::PLAY)).clicked() { let _ = self.jobs.send(Job::Launch(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); let _ = self.jobs.send(Job::CleanBuild(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.jobs.send(Job::OpenApp(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.jobs.send(Job::OpenProject(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { let _ = self.jobs.send(Job::Shortcut(app.clone())); self.notice = "Создаётся ярлык приложения…".into(); ui.close_menu(); }
+                        if ui.button(format!("{}  Запустить", egui_phosphor::regular::PLAY)).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
+                        if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
+                        if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.enqueue_job(Job::OpenApp(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.enqueue_job(Job::OpenProject(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык приложения…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Показать лог сборки", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
-                        if ui.button(format!("{}  Удалить программу", egui_phosphor::regular::TRASH)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); let _ = self.jobs.send(Job::Remove(app.clone())); ui.close_menu(); }
+                        if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Удалить программу", egui_phosphor::regular::TRASH))).clicked() { if self.enqueue_job(Job::Remove(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); } ui.close_menu(); }
                     });
                 });
             });
@@ -969,7 +1151,16 @@ impl Nexora {
                 ("Установить", egui::Color32::from_rgb(37, 45, 59), Some(Job::Install(app.clone())))
             };
             let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 63, 77))));
-            if response.clicked() { if let Some(job) = job { let state = self.states.entry(app.name.clone()).or_default(); if matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_)) { state.busy = true; state.error = false; state.status = if matches!(&job, &Job::Install(_)) { "Клонирование…".into() } else { "Сборка программы (cargo build --release)…".into() }; } let _ = self.jobs.send(job); } }
+            if response.clicked() {
+                if let Some(job) = job {
+                    let is_build_job = matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_));
+                    let status = if matches!(&job, &Job::Install(_)) { "Клонирование…" } else { "Сборка программы (cargo build --release)…" };
+                    if self.enqueue_job(job) && is_build_job {
+                        let state = self.states.entry(app.name.clone()).or_default();
+                        state.busy = true; state.error = false; state.status = status.into();
+                    }
+                }
+            }
         });
         if card_response.response.hovered() { ui.painter().rect_stroke(card_response.response.rect, 10.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(71, 142, 231)), egui::StrokeKind::Inside); }
         ui.add_space(10.0);
@@ -1021,19 +1212,19 @@ impl Nexora {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(format!("{} Открыть в NexoraStudio", egui_phosphor::regular::FILM_REEL)).clicked() {
                     if let Some(app) = studio.clone() {
-                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.jobs.send(Job::LaunchFile(app, item.path.clone())); }
+                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.enqueue_job(Job::LaunchFile(app, item.path.clone())); }
                         else { self.notice = "Сначала установите NexoraStudio".into(); }
                     }
                 }
                 if ui.button(format!("{} Воспроизвести в NexoraPlay", egui_phosphor::regular::PLAY)).clicked() {
                     if let Some(app) = player.clone() {
-                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.jobs.send(Job::LaunchFile(app, item.path.clone())); }
+                        if is_executable_file(&self.paths.launch_binary(&app)) { let _ = self.enqueue_job(Job::LaunchFile(app, item.path.clone())); }
                         else { self.notice = "Сначала установите NexoraPlay".into(); }
                     }
                 }
                 if ui.button(format!("{} Показать в папке", egui_phosphor::regular::FOLDER_OPEN)).clicked() {
                     let parent = if item.path.is_dir() { item.path.clone() } else { item.path.parent().unwrap_or(Path::new(".")).to_path_buf() };
-                    let _ = self.jobs.send(Job::OpenPath(parent));
+                    let _ = self.enqueue_job(Job::OpenPath(parent));
                 }
             });
         });
@@ -1047,27 +1238,37 @@ impl Nexora {
         });
         ui.label(egui::RichText::new("Проекты, записи экрана и аудиофайлы из рабочего пространства Nexora.").small().color(egui::Color32::from_rgb(145, 155, 173)));
         ui.add_space(10.0);
-        if refresh || !self.workspace_scanned { self.workspace_cache = workspace_items(&self.paths); self.workspace_scanned = true; }
-        if refresh { self.notice = "Список файлов обновлён".into(); }
+        if (refresh || !self.workspace_scanned) && !self.workspace_loading {
+            if self.enqueue_job(Job::ScanWorkspace) { self.workspace_loading = true; }
+        }
+        if refresh { self.notice = "Обновление списка файлов…".into(); }
         let mut items = self.workspace_cache.clone();
         if !self.search.trim().is_empty() {
             let query = self.search.to_lowercase();
             items.retain(|item| item.path.to_string_lossy().to_lowercase().contains(query.as_str()));
         }
-        if items.is_empty() { ui.label(egui::RichText::new("Пока нет проектов или записей. Файлы появятся в ~/Nexora/Projects и ~/Nexora/Media.").color(egui::Color32::GRAY)); }
+        if items.is_empty() {
+            let message = if self.workspace_loading { "Сканирование проектов и медиафайлов…" } else { "Пока нет проектов или записей. Файлы появятся в ~/Nexora/Projects и ~/Nexora/Media." };
+            ui.label(egui::RichText::new(message).color(egui::Color32::GRAY));
+        }
         let columns = ((ui.available_width() / 360.0).floor() as usize).clamp(1, 4);
         ui.columns(columns, |uis| { for (index, item) in items.into_iter().enumerate() { self.workspace_card(&mut uis[index % columns], item); } });
     }
     fn system_page(&mut self, ui: &mut egui::Ui) {
-        if !self.system_checked { self.system_info = SystemInfo::collect(); self.system_checked = true; }
+        if !self.system_checked && !self.system_check_pending {
+            if self.enqueue_job(Job::CheckSystem) { self.system_check_pending = true; }
+        }
         ui.add_space(10.0);
         let mut refresh = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("СИСТЕМА CACHYOS").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
             refresh = ui.button(format!("{} Проверить систему", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked();
         });
-        if refresh { self.system_info = SystemInfo::collect(); self.notice = "Диагностика системы обновлена".into(); }
+        if refresh && !self.system_check_pending {
+            if self.enqueue_job(Job::CheckSystem) { self.system_check_pending = true; self.notice = "Проверка системы выполняется в фоне…".into(); }
+        }
         ui.add_space(9.0);
+        if !self.system_checked { ui.label(egui::RichText::new("Сбор сведений о системе выполняется в фоне…").small().color(egui::Color32::GRAY)); }
         egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(21, 25, 34)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 48, 66))).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
             ui.label(egui::RichText::new(format!("Процессор: {}", self.system_info.cpu)).strong());
             ui.label(format!("Графика: {}", self.system_info.gpu));
@@ -1087,7 +1288,11 @@ impl Nexora {
                         let (icon, color, state) = if tool.available { (egui_phosphor::regular::CHECK_CIRCLE, egui::Color32::from_rgb(88, 207, 142), "Установлено") } else { (egui_phosphor::regular::WARNING_CIRCLE, egui::Color32::from_rgb(242, 166, 76), "Не установлено") };
                         ui.label(egui::RichText::new(icon).size(20.0).color(color));
                         ui.vertical(|ui| { ui.label(egui::RichText::new(&tool.name).strong()); ui.label(egui::RichText::new(format!("{} · {state}", tool.package)).small().color(color)); });
-                        if !tool.available && ui.button("Установить").clicked() { let _ = self.jobs.send(Job::InstallPackage(tool.package.clone())); }
+                        let pending = self.pending_packages.contains(&tool.package);
+                        if !tool.available && ui.add_enabled(!pending, egui::Button::new(if pending { "Устанавливается…" } else { "Установить" })).clicked() {
+                            let package = tool.package.clone();
+                            if self.enqueue_job(Job::InstallPackage(package.clone())) { self.pending_packages.insert(package); }
+                        }
                     });
                 });
             }
@@ -1102,7 +1307,7 @@ impl Nexora {
         let entries = [("Apps", &self.paths.apps, "Исходный код установленных приложений"), ("Bin", &self.paths.bin, "Быстрые исполняемые файлы релизных сборок"), ("Projects", &self.paths.projects, "Проекты пользователя для приложений Nexora"), ("Media", &self.paths.media, "Записи экрана и звука"), ("Config", &self.paths.config, "Реестр приложений и настройки Nexora"), ("Logs", &self.paths.logs, "Журналы сборок и обновлений")];
         for (name, path, explanation) in entries {
             egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(9.0).inner_margin(14.0).show(ui, |ui| {
-                ui.horizontal(|ui| { ui.label(egui::RichText::new(egui_phosphor::regular::FOLDER_OPEN).size(21.0).color(egui::Color32::from_rgb(91, 160, 230))); ui.vertical(|ui| { ui.label(egui::RichText::new(name).strong()); ui.label(egui::RichText::new(explanation).small().color(egui::Color32::GRAY)); ui.label(egui::RichText::new(path.display().to_string()).small().monospace().color(egui::Color32::from_rgb(109, 183, 202))); }); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Открыть").clicked() { let _ = Command::new("xdg-open").arg(path).spawn(); } }); });
+                ui.horizontal(|ui| { ui.label(egui::RichText::new(egui_phosphor::regular::FOLDER_OPEN).size(21.0).color(egui::Color32::from_rgb(91, 160, 230))); ui.vertical(|ui| { ui.label(egui::RichText::new(name).strong()); ui.label(egui::RichText::new(explanation).small().color(egui::Color32::GRAY)); ui.label(egui::RichText::new(path.display().to_string()).small().monospace().color(egui::Color32::from_rgb(109, 183, 202))); }); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.button("Открыть").clicked() { let _ = self.jobs.try_send(Job::OpenPath(path.to_path_buf())); } }); });
             });
             ui.add_space(8.0);
         }
@@ -1113,12 +1318,15 @@ impl Nexora {
         egui::Frame::group(ui.style()).inner_margin(20.0).show(ui, |ui| {
             ui.set_max_width(720.0);
             ui.heading("Настройки Nexora"); ui.add_space(12.0);
-            ui.label("Интервал проверки GitHub"); ui.add(egui::Slider::new(&mut self.settings.auto_check_seconds, 5..=300).suffix(" сек"));
+            ui.label("Интервал проверки GitHub"); ui.add(egui::Slider::new(&mut self.settings.auto_check_seconds, 300..=3600).suffix(" сек"));
             ui.checkbox(&mut self.settings.native_cpu, "Оптимизировать сборки для процессора (target-cpu=native)");
             ui.add_space(14.0);
-            if ui.button("Сохранить настройки").clicked() { save_settings(&self.settings, &self.paths); let _ = self.jobs.send(Job::SaveSettings(self.settings.clone())); self.notice = "Настройки сохранены".into(); }
+            if ui.button("Сохранить настройки").clicked() { save_settings(&self.settings, &self.paths); let _ = self.enqueue_job(Job::SaveSettings(self.settings.clone())); self.notice = "Настройки сохранены".into(); }
         });
     }
+}
+impl Drop for Nexora {
+    fn drop(&mut self) { self.shutdown.store(true, Ordering::Release); }
 }
 impl eframe::App for Nexora {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1140,23 +1348,44 @@ impl eframe::App for Nexora {
                         }
                     }
                     self.states = states;
-                    self.icons.clear();
                 }
-                Event::Log(app, line) => { let lines = self.logs.entry(app).or_default(); lines.push(line); if lines.len() > 700 { lines.remove(0); } }
+                Event::Log(app, line) => {
+                    if !self.logs.contains_key(&app) && self.logs.len() >= 32 {
+                        if let Some(oldest) = self.logs.keys().next().cloned() { self.logs.remove(&oldest); self.log_bytes.remove(&oldest); }
+                    }
+                    let bytes = line.len();
+                    let total = self.log_bytes.entry(app.clone()).or_default();
+                    *total = (*total).saturating_add(bytes);
+                    let lines = self.logs.entry(app).or_default();
+                    lines.push_back(line);
+                    while lines.len() > 700 || *total > 256 * 1024 {
+                        if let Some(removed) = lines.pop_front() { *total = (*total).saturating_sub(removed.len()); } else { break; }
+                    }
+                }
                 Event::Progress(app, progress, status) => { let state = self.states.entry(app).or_default(); state.busy = true; state.error = false; state.progress = progress; state.status = status; }
                 Event::Finished(app, ok, status) => {
+                    self.icons.remove(&app);
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.error = !ok; state.status = status.clone();
                     if status.starts_with("Сборка завершена") { state.installed = true; state.update = false; }
                     if status.starts_with("Программа удалена") { state.installed = false; state.update = false; }
-                    self.notice = status; let _ = self.jobs.send(Job::Scan);
+                    self.notice = status; let _ = self.enqueue_job(Job::Scan);
                 }
-                Event::SelfUpdate(update) => self.self_update = update,
+                Event::SelfUpdateChecked(update) => self.self_update = update,
+                Event::SelfUpdateCompleted(update) => { self.self_update = update; self.self_update_busy = false; },
+                Event::WorkspaceScanned(items) => { self.workspace_cache = items; self.workspace_scanned = true; self.workspace_loading = false; },
+                Event::SystemChecked(info) => { self.system_info = info; self.system_checked = true; self.system_check_pending = false; },
+                Event::PackageFinished(package, success) => {
+                    self.pending_packages.remove(&package);
+                    self.system_checked = false;
+                    self.notice = if success { format!("Пакет {package} установлен") } else { format!("Не удалось установить пакет {package}") };
+                },
                 Event::Notice(message) => self.notice = message,
             }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.ctrl) { ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("search_apps"))); }
-        ctx.request_repaint_after(Duration::from_millis(300));
+        let has_active_work = self.states.values().any(|state| state.busy);
+        ctx.request_repaint_after(if has_active_work { Duration::from_millis(120) } else { Duration::from_secs(1) });
         egui::TopBottomPanel::top("artcraft_header").frame(egui::Frame::new().fill(egui::Color32::from_rgb(14, 16, 21)).inner_margin(egui::Margin::symmetric(16, 9))).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.horizontal(|ui| {
@@ -1179,19 +1408,20 @@ impl eframe::App for Nexora {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки").clicked() { self.page = 6; }
-                    let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update)).cloned().collect::<Vec<_>>();
+                    let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update && !state.busy)).cloned().collect::<Vec<_>>();
                     let updates = pending_updates.len();
-                    if ui.add(egui::Button::new(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
+                    if ui.add_enabled(!pending_updates.is_empty(), egui::Button::new(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
                         for app in pending_updates {
-                            let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
-                            let _ = self.jobs.send(Job::Update(app));
+                            if self.enqueue_job(Job::Update(app.clone())) {
+                                let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
+                            }
                         }
                     }
                     ui.label(egui::RichText::new(format!("{} {} сек", egui_phosphor::regular::ARROW_CLOCKWISE, self.settings.auto_check_seconds)).small().color(egui::Color32::from_rgb(126, 190, 157)));
                     ui.button(egui::RichText::new(format!("{} {updates}", egui_phosphor::regular::BELL)).size(14.0)).on_hover_text(format!("Доступно обновлений: {updates}"));
                     if self.self_update {
-                        if ui.add(egui::Button::new(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38))).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
-                    } else if ui.button(format!("{} Проверить Nexora", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let _ = self.jobs.send(Job::SelfUpdate); }
+                        if ui.add_enabled(!self.self_update_busy, egui::Button::new(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38))).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
+                    } else if ui.add_enabled(!self.self_update_busy, egui::Button::new(format!("{} Проверить Nexora", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
                 });
             });
         });
@@ -1238,13 +1468,15 @@ impl eframe::App for Nexora {
 fn main() -> eframe::Result<()> {
     let paths = AppPaths::new();
     paths.ensure();
-    let (jobs_tx, jobs_rx) = unbounded();
-    let (events_tx, events_rx) = unbounded();
+    let (jobs_tx, jobs_rx) = bounded(32);
+    let (events_tx, events_rx) = bounded(1024);
     let worker_paths = paths.clone();
-    thread::Builder::new().name("nexora-worker".into()).spawn(move || worker(jobs_rx, events_tx, worker_paths)).expect("Не удалось запустить обработчик приложений");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = shutdown.clone();
+    thread::Builder::new().name("nexora-worker".into()).spawn(move || worker(jobs_rx, events_tx, worker_paths, worker_shutdown)).expect("Не удалось запустить обработчик приложений");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1460.0, 900.0]).with_min_inner_size([1060.0, 680.0]).with_title("Nexora"),
         ..Default::default()
     };
-    eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, paths)))))
+    eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, paths, shutdown)))))
 }
