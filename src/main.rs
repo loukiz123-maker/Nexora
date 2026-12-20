@@ -653,8 +653,9 @@ fn newest_release_executable(release: &Path) -> Option<PathBuf> {
 }
 fn verify_ruststudio_source(source: &Path) -> Result<(), String> {
     let origin = run_cmd("git", &["remote", "get-url", "origin"], Some(source))?;
-    let normalize = |value: &str| value.trim().trim_end_matches(".git").trim_end_matches('/');
-    if normalize(&origin) != normalize(RUSTSTUDIO_REPO) {
+    let normalized_origin = origin.trim().trim_end_matches(".git").trim_end_matches('/');
+    let normalized_expected = RUSTSTUDIO_REPO.trim_end_matches(".git").trim_end_matches('/');
+    if normalized_origin != normalized_expected {
         return Err(format!("Проверка источника RUSTSTUDIO-IDE не пройдена: origin указывает на {}", origin.trim()));
     }
     let branch = run_cmd("git", &["branch", "--show-current"], Some(source))?;
