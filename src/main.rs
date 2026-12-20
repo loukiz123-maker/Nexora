@@ -35,6 +35,8 @@ fn pinned_branch(app: &AppEntry) -> Option<&'static str> {
 #[serde(default)]
 struct Settings {
     auto_check_seconds: u64,
+    auto_check_updates: bool,
+    last_update_check: Option<u64>,
     native_cpu: bool,
     apps: Vec<AppEntry>,
 }
@@ -42,6 +44,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             auto_check_seconds: 900,
+            auto_check_updates: true,
+            last_update_check: None,
             native_cpu: true,
             apps: vec![
                 AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() },
@@ -59,9 +63,19 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Default)]
+struct UpdateCheckUi {
+    running: bool,
+    completed: usize,
+    total: usize,
+    current: String,
+}
+
+#[derive(Clone, Default)]
 struct AppState {
     installed: bool,
     update: bool,
+    update_checking: bool,
+    update_error: Option<String>,
     busy: bool,
     progress: f32,
     status: String,
@@ -156,6 +170,8 @@ impl AppPaths {
 enum Job {
     Scan,
     SaveSettings(Settings),
+    CheckUpdates,
+    CheckUpdate(AppEntry),
     Install(AppEntry),
     Update(AppEntry),
     Build(AppEntry),
@@ -174,6 +190,10 @@ enum Job {
 }
 enum Event {
     Scanned(HashMap<String, AppState>),
+    UpdateCheckStarted { apps: Vec<String>, total: usize },
+    UpdateCheckProgress { app: String, completed: usize, total: usize },
+    UpdateCheckResult { app: String, update: Option<bool>, error: Option<String> },
+    UpdateCheckFinished { timestamp: u64, checked: usize, total: usize, errors: usize },
     Log(String, String),
     Progress(String, f32, String),
     Finished(String, bool, String),
@@ -213,6 +233,8 @@ fn load_settings(paths: &AppPaths) -> Settings {
     if let Ok(data) = fs::read_to_string(preferences_config(paths)) {
         if let Ok(saved) = serde_json::from_str::<Settings>(&data) {
             settings.auto_check_seconds = saved.auto_check_seconds.clamp(300, 3600);
+            settings.auto_check_updates = saved.auto_check_updates;
+            settings.last_update_check = saved.last_update_check;
             settings.native_cpu = saved.native_cpu;
         }
     }
@@ -246,8 +268,8 @@ fn save_settings(settings: &Settings, paths: &AppPaths) {
     let _ = fs::create_dir_all(&paths.config);
     if let Ok(data) = serde_json::to_string_pretty(&settings.apps) { let _ = fs::write(apps_config(paths), data); }
     #[derive(Serialize)]
-    struct Preferences { auto_check_seconds: u64, native_cpu: bool }
-    let prefs = Preferences { auto_check_seconds: settings.auto_check_seconds, native_cpu: settings.native_cpu };
+    struct Preferences { auto_check_seconds: u64, auto_check_updates: bool, last_update_check: Option<u64>, native_cpu: bool }
+    let prefs = Preferences { auto_check_seconds: settings.auto_check_seconds, auto_check_updates: settings.auto_check_updates, last_update_check: settings.last_update_check, native_cpu: settings.native_cpu };
     if let Ok(data) = serde_json::to_string_pretty(&prefs) { let _ = fs::write(preferences_config(paths), data); }
 }
 fn spawn_reaped(mut command: Command) -> std::io::Result<()> {
@@ -266,30 +288,76 @@ fn run_cmd(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, S
     let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     if output.status.success() { Ok(text) } else { Err(text) }
 }
+fn redact_git_credentials(line: &str) -> String {
+    let mut safe = line.to_string();
+    if let Some(scheme_end) = safe.find("://") {
+        let authority_start = scheme_end + 3;
+        let authority_end = safe[authority_start..].find(|character: char| character.is_whitespace() || matches!(character, '/' | '\'' | '"'))
+            .map(|offset| authority_start + offset).unwrap_or(safe.len());
+        if let Some(credentials_end) = safe[authority_start..authority_end].rfind('@') {
+            safe.replace_range(authority_start..authority_start + credentials_end, "[данные скрыты]");
+        }
+    }
+    safe
+}
+fn explain_git_fetch_error(detail: &str, code: i32) -> String {
+    let lower = detail.to_lowercase();
+    if ["could not resolve host", "could not resolve proxy", "failed to connect", "network is unreachable", "connection timed out", "operation timed out"].iter().any(|needle| lower.contains(*needle)) {
+        return "Нет соединения с GitHub. Проверьте интернет и повторите проверку.".into();
+    }
+    if ["authentication failed", "could not read username", "repository not found", "permission denied", "access denied", "http 401", "http 403", "error: 401", "error: 403", "error: 404", "404 not found"].iter().any(|needle| lower.contains(*needle)) {
+        return "GitHub не предоставил доступ: проверьте URL репозитория, авторизацию и права на приватный репозиторий.".into();
+    }
+    let summary = detail.lines().map(str::trim).filter(|line| !line.is_empty()).take(2).map(redact_git_credentials).collect::<Vec<_>>().join(" · ");
+    if summary.is_empty() { format!("git fetch завершился с кодом {code}; проверьте подключение к GitHub и доступ к репозиторию.") }
+    else { format!("git fetch завершился с кодом {code}: {summary}") }
+}
 fn fetch_all_branches(path: &Path, shutdown: &AtomicBool) -> Result<(), String> {
     if shutdown.load(Ordering::Acquire) { return Err("Проверка отменена при закрытии Nexora".into()); }
     let mut command = Command::new("git");
     command.args(["fetch", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*", "--prune"])
         .current_dir(path).env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000").env("GIT_HTTP_LOW_SPEED_TIME", "30")
-        .stdout(Stdio::null()).stderr(Stdio::null());
+        .stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(unix)] {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     let mut child = command.spawn().map_err(|error| format!("Не удалось запустить git fetch: {error}"))?;
+    let stderr = child.stderr.take().ok_or_else(|| "Не удалось прочитать ответ git fetch".to_string())?;
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr;
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let remaining = (64 * 1024usize).saturating_sub(bytes.len());
+                    bytes.extend_from_slice(&buffer[..count.min(remaining)]);
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
     let started = std::time::Instant::now();
     loop {
         if shutdown.load(Ordering::Acquire) || started.elapsed() >= Duration::from_secs(90) {
             terminate_child_tree(&mut child);
             let _ = child.wait();
-            return Err(if shutdown.load(Ordering::Acquire) { "Проверка отменена при закрытии Nexora" } else { "Истекло время ожидания git fetch" }.into());
+            let detail = stderr_reader.join().unwrap_or_default();
+            return Err(if shutdown.load(Ordering::Acquire) { "Проверка отменена при закрытии Nexora".into() }
+                else if detail.trim().is_empty() { "GitHub не ответил за 90 секунд. Проверьте интернет и доступ к репозиторию.".into() }
+                else { explain_git_fetch_error(&detail, -1) });
         }
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("git fetch завершился с кодом {}", status.code().unwrap_or(-1))),
+            Ok(Some(status)) => {
+                let detail = stderr_reader.join().unwrap_or_default();
+                if status.success() { return Ok(()); }
+                return Err(explain_git_fetch_error(&detail, status.code().unwrap_or(-1)));
+            }
             Ok(None) => thread::sleep(Duration::from_millis(100)),
-            Err(error) => { terminate_child_tree(&mut child); let _ = child.wait(); return Err(format!("Не удалось дождаться git fetch: {error}")); }
+            Err(error) => { terminate_child_tree(&mut child); let _ = child.wait(); let _ = stderr_reader.join(); return Err(format!("Не удалось дождаться git fetch: {error}")); }
         }
     }
 }
@@ -465,7 +533,56 @@ fn check_nexora_update(shutdown: &AtomicBool) -> Result<(String, bool), String> 
     let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
     Ok((remote_ref, update))
 }
-fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, update_cache: &mut HashMap<String, bool>, check_remote: bool, shutdown: &AtomicBool) {
+fn app_is_installed(app: &AppEntry, paths: &AppPaths) -> bool {
+    is_executable_file(&paths.launch_binary(app))
+        && (pinned_branch(app).is_none() || paths.install_marker(app).is_file())
+}
+fn unix_timestamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn check_one_app_update(app: &AppEntry, paths: &AppPaths, shutdown: &AtomicBool) -> Result<bool, String> {
+    if !app_is_installed(app, paths) { return Err("Программа не отмечена как установленная; проверка обновления пропущена".into()); }
+    let source = paths.app(app);
+    if !source.join(".git").exists() { return Err("Не найдены исходники Git программы; переустановите её для проверки обновлений".into()); }
+    let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&source))?;
+    fetch_all_branches(&source, shutdown)?;
+    let (remote_ref, remote_revision) = tracked_remote_cargo_branch(&source, pinned_branch(app))
+        .ok_or_else(|| "Не удалось определить отслеживаемую ветку GitHub. Проверьте ветку и права доступа к репозиторию.".to_string())?;
+    Ok(remote_is_fast_forward_ahead(&source, &local, &remote_ref, &remote_revision))
+}
+fn run_update_checks(settings: &mut Settings, update_cache: &mut HashMap<String, bool>, paths: &AppPaths, events: &Sender<Event>, shutdown: &AtomicBool, only: Option<AppEntry>) {
+    let apps: Vec<AppEntry> = match only {
+        Some(app) => vec![app],
+        None => settings.apps.iter().filter(|app| app_is_installed(app, paths)).cloned().collect(),
+    };
+    let names = apps.iter().map(|app| app.name.clone()).collect::<Vec<_>>();
+    let total = apps.len();
+    let _ = events.send(Event::UpdateCheckStarted { apps: names, total });
+    let mut checked = 0usize;
+    let mut errors = 0usize;
+    for (index, app) in apps.iter().enumerate() {
+        if shutdown.load(Ordering::Acquire) { break; }
+        let _ = events.send(Event::UpdateCheckProgress { app: app.name.clone(), completed: checked, total });
+        match check_one_app_update(app, paths, shutdown) {
+            Ok(update) => {
+                update_cache.insert(app.name.clone(), update);
+                let _ = events.send(Event::UpdateCheckResult { app: app.name.clone(), update: Some(update), error: None });
+            }
+            Err(error) => {
+                errors += 1;
+                send_log(events, paths, &app.name, format!("Проверка обновления не выполнена: {error}"));
+                let _ = events.send(Event::UpdateCheckResult { app: app.name.clone(), update: None, error: Some(error) });
+            }
+        }
+        checked = index + 1;
+        let _ = events.send(Event::UpdateCheckProgress { app: String::new(), completed: checked, total });
+    }
+    let timestamp = unix_timestamp();
+    settings.last_update_check = Some(timestamp);
+    save_settings(settings, paths);
+    let _ = events.send(Event::UpdateCheckFinished { timestamp, checked, total, errors });
+}
+fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, update_cache: &mut HashMap<String, bool>, shutdown: &AtomicBool) {
     let active_names: HashSet<String> = settings.apps.iter().map(|app| app.name.clone()).collect();
     update_cache.retain(|name, _| active_names.contains(name));
     let mut states = HashMap::new();
@@ -473,48 +590,45 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, upd
         if shutdown.load(Ordering::Acquire) { break; }
         let path = paths.app(app);
         let binary = paths.launch_binary(app);
-        let installed = is_executable_file(&binary)
-            && (pinned_branch(app).is_none() || paths.install_marker(app).is_file());
+        let installed = app_is_installed(app, paths);
         let mut state = AppState { installed, disk_size: fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0), ..Default::default() };
-        if path.join(".git").exists() {
+        if installed && path.join(".git").exists() {
             state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&path)).ok().map(|value| value.trim().to_string()).unwrap_or_default();
-            if check_remote {
-                let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
-                let remote = fetch_all_branches(&path, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&path, pinned_branch(app)));
-                if let (Some(local), Some((remote_ref, remote_revision))) = (local, remote) {
-                    update_cache.insert(app.name.clone(), remote_is_fast_forward_ahead(&path, &local, &remote_ref, &remote_revision));
-                }
-            }
-        } else if check_remote {
-            update_cache.insert(app.name.clone(), false);
+            state.update = update_cache.get(&app.name).copied().unwrap_or(false);
+        } else {
+            update_cache.remove(&app.name);
         }
-        state.update = update_cache.get(&app.name).copied().unwrap_or(false);
         states.insert(app.name.clone(), state);
     }
     let _ = events.send(Event::Scanned(states));
-    if check_remote && !shutdown.load(Ordering::Acquire) {
-        if let Ok((_, update)) = check_nexora_update(shutdown) {
-            let _ = events.send(Event::SelfUpdateChecked(update));
-        }
-    }
 }
 fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>) {
     let mut settings = load_settings(&paths);
     let mut update_cache = HashMap::new();
-    check_apps(&settings, &paths, &events, &mut update_cache, false, shutdown.as_ref());
-    let mut next_update_check = std::time::Instant::now();
+    check_apps(&settings, &paths, &events, &mut update_cache, shutdown.as_ref());
+    let interval = Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600));
+    let mut next_update_check = std::time::Instant::now() + interval;
     while !shutdown.load(Ordering::Acquire) {
-        let wait = next_update_check.saturating_duration_since(std::time::Instant::now());
+        let wait = if settings.auto_check_updates {
+            next_update_check.saturating_duration_since(std::time::Instant::now())
+        } else {
+            Duration::from_secs(86_400)
+        };
         match jobs.recv_timeout(wait) {
-            Ok(Job::Scan) => check_apps(&settings, &paths, &events, &mut update_cache, false, shutdown.as_ref()),
+            Ok(Job::Scan) => check_apps(&settings, &paths, &events, &mut update_cache, shutdown.as_ref()),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                check_apps(&settings, &paths, &events, &mut update_cache, true, shutdown.as_ref());
-                next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600));
+                if settings.auto_check_updates {
+                    run_update_checks(&mut settings, &mut update_cache, &paths, &events, shutdown.as_ref(), None);
+                    next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600));
+                }
             }
             Ok(job) => {
                 let settings_changed = matches!(&job, Job::SaveSettings(_));
-                process_job(job, &mut settings, &paths, &events, shutdown.as_ref());
-                if settings_changed { next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600)); }
+                let manual_check = matches!(&job, Job::CheckUpdates | Job::CheckUpdate(_));
+                process_job(job, &mut settings, &mut update_cache, &paths, &events, shutdown.as_ref());
+                if settings_changed || manual_check {
+                    next_update_check = std::time::Instant::now() + Duration::from_secs(settings.auto_check_seconds.clamp(300, 3600));
+                }
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         }
@@ -713,26 +827,27 @@ fn replace_executable(source: &Path, target: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>, shutdown: &AtomicBool) {
-    if shutdown.load(Ordering::Acquire) { return; }
+fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>, shutdown: &AtomicBool) -> bool {
+    if shutdown.load(Ordering::Acquire) { return false; }
     let source = paths.app(app);
     if pinned_branch(app).is_some() {
         if let Err(error) = verify_ruststudio_source(&source) {
             send_log(events, paths, &app.name, error.clone());
             let _ = events.send(Event::Finished(app.name.clone(), false, "Проверка версии RUSTSTUDIO-IDE не пройдена. Подробности в журнале".into()));
-            return;
+            return false;
         }
     }
     let _ = events.send(Event::Progress(app.name.clone(), 0.18, "Сборка программы (cargo build --release)…".into()));
     let mut command = Command::new("cargo");
     command.args(["build", "--release"]).current_dir(&source);
     if native { command.env("RUSTFLAGS", "-C target-cpu=native"); }
+    let mut successful_install = false;
     match stream_command(command, &app.name, paths, events, "Сборка программы (cargo build --release)…", shutdown) {
         Ok(()) => {
             let Some(built) = find_built_binary(app, &source) else {
                 send_log(events, paths, &app.name, "Не удалось определить исполняемый файл в target/release".into());
                 let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка завершена, но исполняемый файл не найден".into()));
-                return;
+                return false;
             };
             let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&app.binary);
             match copy_executable(&built, &paths.binary(app)) {
@@ -744,7 +859,7 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                             send_log(events, paths, &app.name, "Ярлык меню KDE создан и запускает установленный исполняемый файл напрямую".into());
                             let marker_result = if pinned_branch(app).is_some() { fs::write(paths.install_marker(app), b"release-built\n") } else { Ok(()) };
                             match marker_result {
-                                Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into())); }
+                                Ok(()) => { successful_install = true; let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into())); }
                                 Err(error) => {
                                     send_log(events, paths, &app.name, format!("Сборка завершена, но не удалось сохранить подтверждение установки: {error}"));
                                     let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка завершена, но подтвердить установку не удалось. Подробности в журнале".into()));
@@ -765,11 +880,18 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
         }
         Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Ошибка сборки. Подробности находятся в журнале".into())); }
     }
+    successful_install
 }
-fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sender<Event>, shutdown: &AtomicBool) {
+fn process_job(job: Job, settings: &mut Settings, update_cache: &mut HashMap<String, bool>, paths: &AppPaths, events: &Sender<Event>, shutdown: &AtomicBool) {
     match job {
         Job::Scan => {},
-        Job::SaveSettings(new) => { *settings = new; save_settings(settings, paths); }
+        Job::SaveSettings(mut new) => {
+            new.last_update_check = settings.last_update_check;
+            *settings = new;
+            save_settings(settings, paths);
+        }
+        Job::CheckUpdates => run_update_checks(settings, update_cache, paths, events, shutdown, None),
+        Job::CheckUpdate(app) => run_update_checks(settings, update_cache, paths, events, shutdown, Some(app)),
         Job::Install(app) => {
             if !settings.apps.iter().any(|item| item.repo == app.repo) { settings.apps.push(app.clone()); save_settings(settings, paths); }
             let target = paths.app(&app);
@@ -820,7 +942,10 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         Job::Update(app) => {
             let source = paths.app(&app);
             match checkout_latest_cargo_branch(&source, shutdown, pinned_branch(&app).is_some(), pinned_branch(&app)) {
-                Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events, shutdown); }
+                Ok((branch, revision)) => {
+                    send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}"));
+                    if build_app(&app, paths, settings.native_cpu, events, shutdown) { update_cache.insert(app.name.clone(), false); }
+                }
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Обновление отменено или не удалось: подробности в журнале; локальная ветка сохранена".into())); }
             }
         }
@@ -1199,6 +1324,7 @@ struct Nexora {
     notice: String,
     self_update: bool,
     self_update_busy: bool,
+    update_check: UpdateCheckUi,
     system_info: SystemInfo,
     system_checked: bool,
     system_check_pending: bool,
@@ -1222,13 +1348,42 @@ impl Nexora {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
+        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, update_check: UpdateCheckUi::default(), system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
     }
     fn enqueue_job(&mut self, job: Job) -> bool {
         match self.jobs.try_send(job) {
             Ok(()) => true,
             Err(crossbeam_channel::TrySendError::Full(_)) => { self.notice = "Очередь фоновых задач заполнена; попробуйте позже".into(); false }
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => { self.notice = "Фоновый обработчик уже остановлен".into(); false }
+        }
+    }
+    fn request_update_check(&mut self, only: Option<AppEntry>) {
+        if self.update_check.running {
+            self.notice = "Проверка обновлений уже выполняется".into();
+            return;
+        }
+        let single = only.is_some();
+        let apps: Vec<AppEntry> = match only.as_ref() {
+            Some(app) => self.settings.apps.iter().find(|item| item.name == app.name && item.repo == app.repo)
+                .filter(|item| self.states.get(&item.name).is_some_and(|state| state.installed))
+                .cloned().into_iter().collect(),
+            None => self.settings.apps.iter().filter(|item| self.states.get(&item.name).is_some_and(|state| state.installed)).cloned().collect(),
+        };
+        if apps.is_empty() {
+            self.notice = if single { "Эта программа не отмечена как установленная".into() } else { "Нет установленных программ для проверки".into() };
+            return;
+        }
+        let total = apps.len();
+        let names = apps.iter().map(|app| app.name.clone()).collect::<Vec<_>>();
+        let job = match only { Some(app) => Job::CheckUpdate(app), None => Job::CheckUpdates };
+        if self.enqueue_job(job) {
+            self.update_check = UpdateCheckUi { running: true, completed: 0, total, current: String::new() };
+            for name in names {
+                let state = self.states.entry(name).or_default();
+                state.update_checking = true;
+                state.update_error = None;
+            }
+            self.notice = format!("Проверяю обновления для {total} программ…");
         }
     }
     fn start_self_update_check(&mut self) {
@@ -1333,6 +1488,7 @@ impl Nexora {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0), |ui| {
                         if ui.add_enabled(state.installed && !state.busy, egui::Button::new(format!("{}  Запустить", egui_phosphor::regular::PLAY))).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
+                        if ui.add_enabled(state.installed && !state.busy && !self.update_check.running, egui::Button::new(format!("{}  Проверить обновление", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { self.request_update_check(Some(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(source_exists && !state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.enqueue_job(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.enqueue_job(Job::OpenProject(app.clone())); ui.close_menu(); }
@@ -1351,6 +1507,13 @@ impl Nexora {
             });
             ui.label(egui::RichText::new(format!("{} · Коммит {}", if state.disk_size > 0 { human_size(state.disk_size) } else { "Размер неизвестен".into() }, if state.last_commit.is_empty() { "—" } else { state.last_commit.as_str() })).small().color(egui::Color32::from_rgb(125, 135, 153)));
             if state.busy { ui.add_space(6.0); ui.add(egui::ProgressBar::new(state.progress).animate(true).text(&state.status)); }
+            if state.update_checking { ui.add_space(5.0); ui.add(egui::ProgressBar::new(0.45).animate(true).text("Проверка версии на GitHub…")); }
+            if let Some(error) = &state.update_error {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(error).small().color(egui::Color32::from_rgb(245, 122, 112)));
+                    if ui.small_button("Журнал").clicked() { self.show_logs = Some(app.name.clone()); }
+                });
+            }
             if state.error {
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
@@ -1544,7 +1707,15 @@ impl Nexora {
         egui::Frame::group(ui.style()).inner_margin(20.0).show(ui, |ui| {
             ui.set_max_width(720.0);
             ui.heading("Настройки Nexora"); ui.add_space(12.0);
-            ui.label("Интервал проверки GitHub"); ui.add(egui::Slider::new(&mut self.settings.auto_check_seconds, 300..=3600).suffix(" сек"));
+            let auto_changed = ui.checkbox(&mut self.settings.auto_check_updates, "Автоматически проверять обновления установленных программ").changed();
+            if auto_changed {
+                if self.enqueue_job(Job::SaveSettings(self.settings.clone())) {
+                    save_settings(&self.settings, &self.paths);
+                    self.notice = if self.settings.auto_check_updates { "Автоматическая проверка обновлений включена".into() } else { "Автоматическая проверка отключена; ручная проверка доступна".into() };
+                }
+            }
+            ui.label("Интервал автоматической проверки GitHub");
+            ui.add_enabled(self.settings.auto_check_updates, egui::Slider::new(&mut self.settings.auto_check_seconds, 300..=3600).suffix(" сек"));
             ui.checkbox(&mut self.settings.native_cpu, "Оптимизировать сборки для процессора (target-cpu=native)");
             ui.add_space(14.0);
             if ui.button("Сохранить настройки").clicked() { save_settings(&self.settings, &self.paths); let _ = self.enqueue_job(Job::SaveSettings(self.settings.clone())); self.notice = "Настройки сохранены".into(); }
@@ -1591,9 +1762,45 @@ impl eframe::App for Nexora {
                         if let Some(current) = states.get_mut(name) {
                             if previous.busy { current.busy = true; current.progress = previous.progress; current.status = previous.status.clone(); }
                             if previous.error { current.error = true; current.status = previous.status.clone(); }
+                            if previous.update_checking { current.update_checking = true; }
+                            if previous.update_error.is_some() { current.update_error = previous.update_error.clone(); }
                         }
                     }
                     self.states = states;
+                }
+                Event::UpdateCheckStarted { apps, total } => {
+                    self.update_check = UpdateCheckUi { running: true, completed: 0, total, current: String::new() };
+                    for name in apps {
+                        let state = self.states.entry(name).or_default();
+                        state.update_checking = true;
+                        state.update_error = None;
+                    }
+                }
+                Event::UpdateCheckProgress { app, completed, total } => {
+                    self.update_check.completed = completed;
+                    self.update_check.total = total;
+                    if !app.is_empty() { self.update_check.current = app; }
+                }
+                Event::UpdateCheckResult { app, update, error } => {
+                    let state = self.states.entry(app).or_default();
+                    state.update_checking = false;
+                    if let Some(update) = update { state.update = update; }
+                    state.update_error = error;
+                }
+                Event::UpdateCheckFinished { timestamp, checked, total, errors } => {
+                    self.settings.last_update_check = Some(timestamp);
+                    self.update_check.running = false;
+                    self.update_check.completed = checked;
+                    self.update_check.total = total;
+                    self.update_check.current.clear();
+                    for state in self.states.values_mut() { state.update_checking = false; }
+                    self.notice = if total == 0 {
+                        "Нет установленных программ для проверки обновлений".into()
+                    } else if errors == 0 {
+                        format!("Проверка завершена: проверено {checked} из {total} программ, ошибок нет")
+                    } else {
+                        format!("Проверка завершена: проверено {checked} из {total}; ошибок: {errors}. Подробности указаны в карточках программ и журнале")
+                    };
                 }
                 Event::Log(app, line) => {
                     if !self.logs.contains_key(&app) && self.logs.len() >= 32 {
@@ -1613,7 +1820,7 @@ impl eframe::App for Nexora {
                     self.icons.remove(&app);
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.error = !ok; state.status = status.clone();
-                    if ok && status == "Сборка завершена" { state.installed = true; state.update = false; }
+                    if ok && status == "Сборка завершена" { state.installed = true; state.update = false; state.update_error = None; }
                     if status.starts_with("Программа удалена") { state.installed = false; state.update = false; }
                     self.notice = status; let _ = self.enqueue_job(Job::Scan);
                 }
@@ -1680,12 +1887,23 @@ impl eframe::App for Nexora {
                 let available: Vec<AppEntry> = self.settings.apps.iter().filter(|app| self.filtered(app) && !self.states.get(&app.name).is_some_and(|state| state.installed)).cloned().collect();
                 match self.page {
                     0 => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("ПРОГРАММЫ").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button(format!("{} Добавить", egui_phosphor::regular::PLUS)).clicked() { self.add_dialog_open = true; }
-                            });
+                            let check_label = if self.update_check.running { "Проверка обновлений…" } else { "Проверить обновления" };
+                            if ui.add_enabled(!self.update_check.running, egui::Button::new(format!("{} {check_label}", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() {
+                                self.request_update_check(None);
+                            }
+                            if ui.button(format!("{} Добавить", egui_phosphor::regular::PLUS)).clicked() { self.add_dialog_open = true; }
                         });
+                        let last_check = self.settings.last_update_check
+                            .map(|timestamp| relative_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(timestamp))))
+                            .unwrap_or_else(|| "ещё не выполнялась".into());
+                        ui.label(egui::RichText::new(format!("Последняя проверка: {last_check}")).small().color(egui::Color32::from_rgb(131, 142, 161)));
+                        if self.update_check.running {
+                            let fraction = if self.update_check.total == 0 { 0.0 } else { self.update_check.completed as f32 / self.update_check.total as f32 };
+                            let current = if self.update_check.current.is_empty() { "Подготовка…".into() } else { format!("Проверяю: {}", self.update_check.current) };
+                            ui.add(egui::ProgressBar::new(fraction).animate(true).text(format!("{current} · {}/{}", self.update_check.completed, self.update_check.total)));
+                        }
                         ui.add_space(9.0);
                         Self::section_title(ui, "УСТАНОВЛЕННЫЕ", installed.len());
                         self.app_grid(ui, installed);
@@ -1741,7 +1959,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{description, is_executable_file, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
+    use super::{description, explain_git_fetch_error, is_executable_file, redact_git_credentials, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
     #[test]
@@ -1762,6 +1980,24 @@ mod tests {
     fn ascii_folder_names_remain_unchanged() {
         assert_eq!(safe_folder("NexoraStudio"), "NexoraStudio");
         assert_eq!(safe_folder("Nexora-Studio_2"), "Nexora-Studio_2");
+    }
+
+    #[test]
+    fn automatic_update_checks_default_on_and_last_check_starts_empty() {
+        let settings = Settings::default();
+        assert!(settings.auto_check_updates);
+        assert_eq!(settings.last_update_check, None);
+    }
+
+    #[test]
+    fn git_fetch_errors_explain_network_and_private_repository_failures() {
+        assert!(explain_git_fetch_error("Could not resolve host: github.com", 128).contains("Нет соединения"));
+        assert!(explain_git_fetch_error("fatal: Authentication failed", 128).contains("приватный репозиторий"));
+    }
+
+    #[test]
+    fn git_fetch_logs_redact_credentials_embedded_in_repository_urls() {
+        assert_eq!(redact_git_credentials("fatal: https://user:secret@github.com/org/repo.git"), "fatal: https://[данные скрыты]@github.com/org/repo.git");
     }
 
     #[test]
