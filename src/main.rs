@@ -54,6 +54,7 @@ struct AppState {
     busy: bool,
     progress: f32,
     status: String,
+    error: bool,
 }
 
 #[derive(Clone)]
@@ -119,13 +120,17 @@ impl AppPaths {
     fn binary(&self, entry: &AppEntry) -> PathBuf { self.bin.join(&entry.binary) }
     fn launch_binary(&self, entry: &AppEntry) -> PathBuf {
         let preferred = self.binary(entry);
-        if preferred.is_file() || entry.name != "NexoraStudio" { return preferred; }
-        let alias = self.bin.join("kadrix-studio");
-        if alias.is_file() { return alias; }
+        if is_executable_file(&preferred) { return preferred; }
+        let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&entry.binary);
+        if is_executable_file(&local_bin) { return local_bin; }
+        if entry.name != "NexoraStudio" { return preferred; }
+        for alias in [self.bin.join("kadrix-studio"), dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin/kadrix-studio")] {
+            if is_executable_file(&alias) { return alias; }
+        }
         let source = self.app(entry);
         for name in ["nexora-studio", "kadrix-studio"] {
             let candidate = source.join("target/release").join(name);
-            if candidate.is_file() { return candidate; }
+            if is_executable_file(&candidate) { return candidate; }
         }
         preferred
     }
@@ -210,8 +215,8 @@ fn fetch_all_branches(path: &Path) -> Result<(), String> {
     Ok(())
 }
 fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
-    let refs = run_cmd("git", &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes/origin/"], Some(path))?;
-    for remote_ref in refs.lines().map(str::trim).filter(|name| !name.is_empty() && *name != "origin/HEAD") {
+    let refs = run_cmd("git", &["branch", "-r", "--sort=-committerdate"], Some(path))?;
+    for remote_ref in refs.lines().map(str::trim).filter(|name| !name.is_empty() && *name != "origin/HEAD" && !name.contains(" -> ")) {
         let tree_path = format!("{remote_ref}:Cargo.toml");
         let has_manifest = Command::new("git").arg("cat-file").arg("-e").arg(&tree_path).current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
         if has_manifest {
@@ -226,8 +231,7 @@ fn checkout_latest_cargo_branch(path: &Path) -> Result<(String, String), String>
     let (remote_ref, revision) = latest_remote_cargo_branch(path)?;
     let dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], Some(path))?;
     if !dirty.trim().is_empty() { return Err("Есть локальные изменения; переключение ветки отменено".into()); }
-    let local_branch = remote_ref.strip_prefix("origin/").unwrap_or(remote_ref.as_str());
-    run_cmd("git", &["checkout", "-B", local_branch, remote_ref.as_str()], Some(path))?;
+    run_cmd("git", &["checkout", "-B", "main", remote_ref.as_str()], Some(path))?;
     Ok((remote_ref, revision))
 }
 fn send_log(events: &Sender<Event>, paths: &AppPaths, app: &str, line: String) {
@@ -271,7 +275,7 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>) {
     let mut states = HashMap::new();
     for app in &settings.apps {
         let path = paths.app(app);
-        let installed = path.join(".git").exists() || paths.binary(app).is_file();
+        let installed = is_executable_file(&paths.launch_binary(app));
         let mut state = AppState { installed, ..Default::default() };
         if path.join(".git").exists() {
             let head = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
@@ -299,31 +303,104 @@ fn worker(jobs: Receiver<Job>, events: Sender<Event>, paths: AppPaths) {
 }
 fn create_shortcut(app: &AppEntry, paths: &AppPaths) {
     let Some(home) = dirs::home_dir() else { return; };
-    let dir = home.join(".local/share/applications");
-    let _ = fs::create_dir_all(&dir);
-    let desktop = format!("[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nIcon=applications-system\nTerminal=false\nCategories=Utility;Development;\n", app.name, paths.binary(app).display());
-    let _ = fs::write(dir.join(format!("{}.desktop", safe_folder(&app.name).to_lowercase())), desktop);
+    let applications = home.join(".local/share/applications");
+    let icon_dir = home.join(".local/share/icons");
+    let _ = fs::create_dir_all(&applications);
+    let _ = fs::create_dir_all(&icon_dir);
+    let icon = icon_dir.join(format!("{}.png", app.binary));
+    let app_icon = paths.app(app).join("assets/icon.png");
+    let fallback_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
+    let source_icon = if app_icon.is_file() { app_icon } else { fallback_icon };
+    if let Err(error) = fs::copy(&source_icon, &icon) { eprintln!("Не удалось установить значок приложения: {error}"); }
+    let desktop = format!("[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n", app.name, paths.binary(app).display(), icon.display());
+    let _ = fs::write(applications.join(format!("{}.desktop", app.binary)), desktop);
+    let _ = Command::new("update-desktop-database").arg(&applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+fn manifest_binary_names(source: &Path) -> Vec<String> {
+    let Ok(contents) = fs::read_to_string(source.join("Cargo.toml")) else { return Vec::new(); };
+    let mut section = String::new();
+    let mut names = Vec::new();
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with('[') { section = line.to_string(); continue; }
+        if section == "[package]" || section == "[[bin]]" {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "name" {
+                    let value = value.split('#').next().unwrap_or("").trim().trim_matches('"').trim_matches('\'');
+                    if !value.is_empty() { names.push(value.to_string()); }
+                }
+            }
+        }
+    }
+    names
+}
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() { return false; }
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        return fs::metadata(path).map(|metadata| metadata.permissions().mode() & 0o111 != 0).unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    { true }
+}
+fn newest_release_executable(release: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(release).ok()?.flatten().filter_map(|entry| {
+        let path = entry.path();
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        if !is_executable_file(&path) || name.ends_with(".d") || name == "build" || name == "deps" { return None; }
+        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        Some((modified, path))
+    }).collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+fn find_built_binary(app: &AppEntry, source: &Path) -> Option<PathBuf> {
+    let release = source.join("target/release");
+    let mut names = vec![app.binary.clone(), app.name.to_lowercase(), app.name.to_lowercase().replace('-', "")];
+    names.extend(manifest_binary_names(source));
+    if app.name == "NexoraStudio" { names.extend(["nexora-studio".into(), "kadrix-studio".into()]); }
+    for name in names {
+        let candidate = release.join(&name);
+        if is_executable_file(&candidate) { return Some(candidate); }
+        let normalized = name.replace('-', "");
+        let candidate = release.join(normalized);
+        if is_executable_file(&candidate) { return Some(candidate); }
+    }
+    newest_release_executable(&release)
+}
+fn copy_executable(source: &Path, target: &Path) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
+    fs::copy(source, target)?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
 }
 fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>) {
     let source = paths.app(app);
-    let _ = events.send(Event::Progress(app.name.clone(), 0.08, "Подготовка сборки".into()));
+    let _ = events.send(Event::Progress(app.name.clone(), 0.08, "Сборка программы (cargo build --release)…".into()));
     let mut command = Command::new("cargo");
     command.args(["build", "--release"]).current_dir(&source);
     if native { command.env("RUSTFLAGS", "-C target-cpu=native"); }
-    match stream_command(command, &app.name, paths, events, "Выполняется cargo build --release") {
+    match stream_command(command, &app.name, paths, events, "Сборка программы (cargo build --release)…") {
         Ok(()) => {
-            let release = source.join("target/release");
-            let mut names = vec![app.binary.as_str()];
-            if app.name == "NexoraStudio" { names.extend(["nexora-studio", "kadrix-studio"]); }
-            let built = names.into_iter().map(|name| release.join(name)).find(|candidate| candidate.is_file());
-            let Some(built) = built else {
-                send_log(events, paths, &app.name, "В release-сборке не найден nexora-studio или kadrix-studio".into());
-                let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка готова, но исполняемый файл не найден".into()));
+            let Some(built) = find_built_binary(app, &source) else {
+                send_log(events, paths, &app.name, "Не удалось определить исполняемый файл в target/release".into());
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка завершена, но исполняемый файл не найден".into()));
                 return;
             };
-            match fs::copy(&built, paths.binary(app)) {
-                Ok(_) => { create_shortcut(app, paths); let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into())); }
-                Err(e) => { send_log(events, paths, &app.name, format!("Не удалось скопировать исполняемый файл {}: {e}", built.display())); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось установить исполняемый файл в каталог Bin".into())); }
+            let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&app.binary);
+            match copy_executable(&built, &paths.binary(app)) {
+                Ok(()) => {
+                    if let Err(error) = copy_executable(&built, &local_bin) { send_log(events, paths, &app.name, format!("Не удалось скопировать файл в ~/.local/bin: {error}")); }
+                    send_log(events, paths, &app.name, format!("Исполняемый файл {} установлен в Nexora/Bin и ~/.local/bin", built.display()));
+                    create_shortcut(app, paths);
+                    let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into()));
+                }
+                Err(error) => {
+                    send_log(events, paths, &app.name, format!("Не удалось установить бинарный файл: {error}"));
+                    let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось установить исполняемый файл".into()));
+                }
             }
         }
         Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Ошибка сборки. Подробности находятся в журнале".into())); }
@@ -338,11 +415,11 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             let target = paths.app(&app);
             let target_existed = target.exists();
             if let Some(parent) = target.parent() { let _ = fs::create_dir_all(parent); }
-            let _ = events.send(Event::Progress(app.name.clone(), 0.04, "Загрузка репозитория GitHub".into()));
+            let _ = events.send(Event::Progress(app.name.clone(), 0.04, "Клонирование…".into()));
             let clone_from = |repository: &str| {
                 let mut command = Command::new("git");
                 command.arg("clone").arg("--progress").arg(repository).arg(&target);
-                stream_command(command, &app.name, paths, events, "Клонирование исходного кода")
+                stream_command(command, &app.name, paths, events, "Клонирование…")
             };
             let clone_result = match clone_from(&app.repo) {
                 Ok(()) => Ok(()),
@@ -381,12 +458,27 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось переключиться на последнюю ветку".into())); }
             }
         }
-        Job::Build(app) => build_app(&app, paths, settings.native_cpu, events),
+        Job::Build(app) => {
+            let source = paths.app(&app);
+            if !source.join("Cargo.toml").exists() {
+                match checkout_latest_cargo_branch(&source) {
+                    Ok((branch, revision)) => send_log(events, paths, &app.name, format!("Найдена ветка с Cargo.toml: {branch} ({revision})")),
+                    Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось найти ветку с Cargo.toml".into())); return; }
+                }
+            }
+            build_app(&app, paths, settings.native_cpu, events);
+        }
         Job::Remove(app) => {
             let source = paths.app(&app);
             let result = if source.exists() { fs::remove_dir_all(source) } else { Ok(()) };
             let _ = fs::remove_file(paths.binary(&app));
-            if let Some(home) = dirs::home_dir() { let _ = fs::remove_file(home.join(".local/share/applications").join(format!("{}.desktop", safe_folder(&app.name).to_lowercase()))); }
+            if let Some(home) = dirs::home_dir() {
+                let _ = fs::remove_file(home.join(".local/bin").join(&app.binary));
+                let _ = fs::remove_file(home.join(".local/share/applications").join(format!("{}.desktop", app.binary)));
+                let _ = fs::remove_file(home.join(".local/share/icons").join(format!("{}.png", app.binary)));
+                let applications = home.join(".local/share/applications");
+                let _ = Command::new("update-desktop-database").arg(applications).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
             match result { Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Программа удалена из Nexora".into())); }, Err(e) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Не удалось удалить программу: {e}"))); } }
         }
         Job::Launch(app) => {
@@ -395,7 +487,7 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
             let _ = fs::create_dir_all(&project);
             match Command::new(&binary).current_dir(project).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
                 Ok(_) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Приложение открыто".into())); }
-                Err(e) => { send_log(events, paths, &app.name, format!("Не удалось запустить {}: {e}", binary.display())); }
+                Err(e) => { let message = format!("Не удалось запустить программу: {e}"); send_log(events, paths, &app.name, format!("{} ({})", message, binary.display())); let _ = events.send(Event::Finished(app.name.clone(), false, message)); }
             }
         }
         Job::OpenApp(app) => { let _ = fs::create_dir_all(paths.app(&app)); let _ = Command::new("xdg-open").arg(paths.app(&app)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(); }
@@ -599,7 +691,7 @@ impl Nexora {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     let dots = ui.button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0));
                     dots.context_menu(|ui| {
-                        if ui.button(format!("{}  Пересобрать проект", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { self.states.entry(app.name.clone()).or_default().busy = true; let _ = self.jobs.send(Job::Build(app.clone())); ui.close_menu(); }
+                        if ui.button(format!("{}  Пересобрать проект", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked() { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Сборка программы (cargo build --release)…".into(); let _ = self.jobs.send(Job::Build(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку приложения", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.jobs.send(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.jobs.send(Job::OpenProject(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Журнал сборки (логи)", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
@@ -616,18 +708,28 @@ impl Nexora {
                 else { ui.label(egui::RichText::new("Доступная версия 0.1.0").small().color(egui::Color32::from_rgb(81, 195, 220))); }
             });
             if state.busy { ui.add_space(6.0); ui.add(egui::ProgressBar::new(state.progress).animate(true).text(&state.status)); }
+            if state.error {
+                ui.add_space(5.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&state.status).small().color(egui::Color32::from_rgb(245, 122, 112)));
+                    if ui.small_button("Журнал").clicked() { self.show_logs = Some(app.name.clone()); }
+                });
+            }
             ui.add_space(9.0);
+            let source_exists = self.paths.app(&app).join(".git").exists();
             let (label, color, job) = if state.busy {
                 ("Выполняется…", egui::Color32::from_rgb(47, 57, 76), None)
             } else if state.update {
                 ("Обновить", egui::Color32::from_rgb(178, 101, 38), Some(Job::Update(app.clone())))
             } else if state.installed {
                 ("Открыть", egui::Color32::from_rgb(37, 45, 59), Some(Job::Launch(app.clone())))
+            } else if source_exists {
+                ("Собрать", egui::Color32::from_rgb(45, 88, 154), Some(Job::Build(app.clone())))
             } else {
                 ("Установить", egui::Color32::from_rgb(37, 45, 59), Some(Job::Install(app.clone())))
             };
             let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 63, 77))));
-            if response.clicked() { if let Some(job) = job { if matches!(&job, &Job::Install(_) | &Job::Update(_)) { self.states.entry(app.name.clone()).or_default().busy = true; } let _ = self.jobs.send(job); } }
+            if response.clicked() { if let Some(job) = job { let state = self.states.entry(app.name.clone()).or_default(); if matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_)) { state.busy = true; state.error = false; state.status = if matches!(&job, &Job::Install(_)) { "Клонирование…".into() } else { "Сборка программы (cargo build --release)…".into() }; } let _ = self.jobs.send(job); } }
         });
         ui.add_space(10.0);
     }
@@ -696,10 +798,25 @@ impl eframe::App for Nexora {
         ctx.set_visuals(visuals);
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::Scanned(states) => { self.states = states; self.icons.clear(); }
+                Event::Scanned(mut states) => {
+                    for (name, previous) in &self.states {
+                        if let Some(current) = states.get_mut(name) {
+                            if previous.busy { current.busy = true; current.progress = previous.progress; current.status = previous.status.clone(); }
+                            if previous.error { current.error = true; current.status = previous.status.clone(); }
+                        }
+                    }
+                    self.states = states;
+                    self.icons.clear();
+                }
                 Event::Log(app, line) => { let lines = self.logs.entry(app).or_default(); lines.push(line); if lines.len() > 700 { lines.remove(0); } }
-                Event::Progress(app, progress, status) => { let state = self.states.entry(app).or_default(); state.busy = true; state.progress = progress; state.status = status; }
-                Event::Finished(app, ok, status) => { let state = self.states.entry(app.clone()).or_default(); state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.status = status.clone(); self.notice = status; let _ = self.jobs.send(Job::Scan); }
+                Event::Progress(app, progress, status) => { let state = self.states.entry(app).or_default(); state.busy = true; state.error = false; state.progress = progress; state.status = status; }
+                Event::Finished(app, ok, status) => {
+                    let state = self.states.entry(app.clone()).or_default();
+                    state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.error = !ok; state.status = status.clone();
+                    if status == "Сборка завершена" { state.installed = true; state.update = false; }
+                    if status == "Программа удалена из Nexora" { state.installed = false; state.update = false; }
+                    self.notice = status; let _ = self.jobs.send(Job::Scan);
+                }
                 Event::SelfUpdate(update) => self.self_update = update,
             }
         }
