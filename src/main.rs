@@ -39,6 +39,77 @@ struct AppEntry {
     repo: String,
     binary: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageManager { Pacman, Apt, Dnf, Zypper }
+impl PackageManager {
+    fn label(self) -> &'static str { match self { Self::Pacman => "pacman", Self::Apt => "APT", Self::Dnf => "DNF", Self::Zypper => "zypper" } }
+}
+#[derive(Clone)]
+struct PackageInstallConfirmation { manager: PackageManager, package: String, app_name: String, plan: String }
+fn system_package(app: &AppEntry) -> Option<&str> {
+    app.repo.strip_prefix("system://").or_else(|| app.repo.strip_prefix("pacman://"))
+}
+fn flatpak_ref(app: &AppEntry) -> Option<&str> { app.repo.strip_prefix("flatpakref://") }
+fn flatpak_download(app: &AppEntry) -> Option<(&str, &str)> {
+    let value = app.repo.strip_prefix("flatpak://")?;
+    let (url, checksum) = value.split_once('|')?;
+    if cfg!(target_arch = "aarch64") {
+        return match app.name.as_str() {
+            "WordCraft" => Some(("https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-aarch64.flatpak", "4688258aec5609a78a6bc4eb30c8e68ed61e5b55ef132c5d229d512c36731b83")),
+            "PdfCraft" => Some(("https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-aarch64.flatpak", "88d4e8b44480738f242aeeaecc47e0235159599704b7d346697bba7171cf3906")),
+            "GridCraft" => Some(("https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-aarch64.flatpak", "b17a12bc82a1f0d0d208ac40f4bc3d4f00c2982e429d58f954347eacda055e2e")),
+            "DeckCraft" => Some(("https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-aarch64.flatpak", "a11f309a7466707b1c65aa966a18d5bff687689d6f863a778cccaef1ee06a754")),
+            _ => Some((url, checksum)),
+        };
+    }
+    if cfg!(target_arch = "x86_64") { Some((url, checksum)) } else { None }
+}
+fn is_external_catalog_app(app: &AppEntry) -> bool { system_package(app).is_some() || flatpak_ref(app).is_some() || app.repo.starts_with("flatpak://") }
+fn is_archived_catalog_app(app: &AppEntry) -> bool {
+    matches!(app.name.as_str(), "NexoraRec" | "NexoraPlay" | "NexoraFX" | "NexoraConvert" | "NexoraShot")
+}
+fn official_source_url(app: &AppEntry) -> Option<&'static str> {
+    match app.name.as_str() {
+        "OBS Studio" => Some("https://obsproject.com/download"),
+        "VLC" => Some("https://www.videolan.org/vlc/"),
+        "WordCraft" => Some("https://getartcraft.com/apps/wordcraft"),
+        "PdfCraft" => Some("https://getartcraft.com/apps/pdfcraft"),
+        "GridCraft" => Some("https://getartcraft.com/apps/gridcraft"),
+        "DeckCraft" => Some("https://getartcraft.com/apps/deckcraft"),
+        _ => None,
+    }
+}
+fn official_install_guide(app: &AppEntry) -> Option<&'static str> {
+    if flatpak_download(app).is_some() { Some("https://getartcraft.com/linux") }
+    else if flatpak_ref(app).is_some() { Some("https://flathub.org/apps/com.obsproject.Studio") }
+    else { None }
+}
+fn arch_package_url(app: &AppEntry) -> Option<&'static str> {
+    match app.name.as_str() {
+        "OBS Studio" => Some("https://archlinux.org/packages/extra/x86_64/obs-studio/"),
+        "VLC" => Some("https://archlinux.org/packages/extra/x86_64/vlc/"),
+        _ => None,
+    }
+}
+fn official_version(app: &AppEntry) -> Option<&'static str> {
+    match app.name.as_str() {
+        "OBS Studio" => Some("33.0.3 · upstream; Flatpak updates via Flathub"),
+        "VLC" => Some("3.0.24 · package version depends on distribution"),
+        "WordCraft" => Some("0.21.0 · in development"),
+        "PdfCraft" => Some("0.23.2 · early alpha"),
+        "GridCraft" => Some("0.20.0 · in development"),
+        "DeckCraft" => Some("0.20.0 · in development/alpha"),
+        _ => None,
+    }
+}
+fn official_license(app: &AppEntry) -> Option<&'static str> {
+    match app.name.as_str() {
+        "OBS Studio" => Some("GPL-2.0-only"),
+        "VLC" => Some("GPL-2.0-or-later / LGPL-2.1-or-later"),
+        "WordCraft" | "PdfCraft" | "GridCraft" | "DeckCraft" => Some("MIT OR Apache-2.0"),
+        _ => None,
+    }
+}
 fn pinned_branch(app: &AppEntry) -> Option<&'static str> {
     let repo = app.repo.trim_end_matches('/').trim_end_matches(".git");
     let verified_repo = RUSTSTUDIO_REPO.trim_end_matches(".git");
@@ -63,14 +134,15 @@ impl Default for Settings {
             native_cpu: true,
             apps: vec![
                 AppEntry { name: "NexoraStudio".into(), repo: STUDIO_REPO.into(), binary: "nexora-studio".into() },
-                AppEntry { name: "NexoraRec".into(), repo: "https://github.com/loukiz123-maker/NexoraRec.git".into(), binary: "nexora-rec".into() },
-                AppEntry { name: "NexoraFX".into(), repo: "https://github.com/loukiz123-maker/NexoraFX.git".into(), binary: "nexora-fx".into() },
-                AppEntry { name: "NexoraPlay".into(), repo: "https://github.com/loukiz123-maker/NexoraPlay.git".into(), binary: "nexora-play".into() },
                 AppEntry { name: "NexoraMusic".into(), repo: "https://github.com/loukiz123-maker/NexoraMusic.git".into(), binary: "nexora-music".into() },
-                AppEntry { name: "NexoraShot".into(), repo: "https://github.com/loukiz123-maker/NexoraShot.git".into(), binary: "nexora-shot".into() },
                 AppEntry { name: "NexoraGrab".into(), repo: "https://github.com/loukiz123-maker/NexoraGrab.git".into(), binary: "nexora-grab".into() },
-                AppEntry { name: "NexoraConvert".into(), repo: "https://github.com/loukiz123-maker/NexoraConvert.git".into(), binary: "nexora-convert".into() },
                 AppEntry { name: "RUSTSTUDIO-IDE".into(), repo: RUSTSTUDIO_REPO.into(), binary: RUSTSTUDIO_BINARY.into() },
+                AppEntry { name: "OBS Studio".into(), repo: "flatpakref://com.obsproject.Studio".into(), binary: "obs".into() },
+                AppEntry { name: "VLC".into(), repo: "system://vlc".into(), binary: "vlc".into() },
+                AppEntry { name: "WordCraft".into(), repo: "flatpak://https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-x86_64.flatpak|333a50c7ddff0d8db76d0c0ef2b9001da1fa2296f3a8e1ed1d27f02c40d613c0".into(), binary: "wordcraft".into() },
+                AppEntry { name: "PdfCraft".into(), repo: "flatpak://https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-x86_64.flatpak|ca9def9327b0ea24760aec2af06dab297b278bc245cad43026eb4b2a476a6475".into(), binary: "pdfcraft".into() },
+                AppEntry { name: "GridCraft".into(), repo: "flatpak://https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.flatpak|6228f93d8452f2d52fa341d05c85747ae16d5997c8328a1dd1d05dbdf028ff8c".into(), binary: "gridcraft".into() },
+                AppEntry { name: "DeckCraft".into(), repo: "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8a1e88e8e963a4545cf7b2c532a1d1acd22912e8297".into(), binary: "deckcraft".into() },
             ],
         }
     }
@@ -212,6 +284,8 @@ impl AppPaths {
     fn binary(&self, entry: &AppEntry) -> PathBuf { self.bin.join(&entry.binary) }
     fn install_marker(&self, entry: &AppEntry) -> PathBuf { self.config.join(format!("{}.installed", safe_folder(&entry.name))) }
     fn launch_binary(&self, entry: &AppEntry) -> PathBuf {
+        if system_package(entry).is_some() { return PathBuf::from("/usr/bin").join(&entry.binary); }
+        if entry.name == "OBS Studio" && is_executable_file(Path::new("/usr/bin/obs")) { return PathBuf::from("/usr/bin/obs"); }
         let preferred = self.binary(entry);
         if is_executable_file(&preferred) { return preferred; }
         let local_bin = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".local/bin").join(&entry.binary);
@@ -278,7 +352,8 @@ enum Job {
     Launch(AppEntry),
     LaunchFile(AppEntry, PathBuf),
     OpenPath(PathBuf),
-    InstallPackage(String),
+    PlanPackage(String, String),
+    InstallPackage(PackageInstallConfirmation),
     ScanWorkspace,
     CheckSystem,
     OpenApp(AppEntry),
@@ -309,7 +384,8 @@ enum Event {
     SelfUpdateCompleted(bool),
     WorkspaceScanned(Vec<WorkspaceItem>),
     SystemChecked(SystemInfo),
-    PackageFinished(String, bool),
+    PackageFinished(String, bool, String),
+    PackagePlanReady(String, Result<PackageInstallConfirmation, String>),
     Notice(String),
 }
 
@@ -353,6 +429,10 @@ fn load_settings(paths: &AppPaths) -> Settings {
         else if let Ok(old) = serde_json::from_str::<LegacySettings>(&data) { if let Some(apps) = old.apps { settings.apps = apps; } }
     }
     for app in &mut settings.apps {
+        if app.name == "OBS Studio" && app.repo == "pacman://obs-studio" {
+            app.repo = "flatpakref://com.obsproject.Studio".into();
+        }
+        if app.name == "VLC" && app.repo == "pacman://vlc" { app.repo = "system://vlc".into(); }
         if app.repo.trim_end_matches('/').trim_end_matches(".git") == RUSTSTUDIO_REPO.trim_end_matches(".git") {
             app.name = "RUSTSTUDIO-IDE".into();
             app.repo = RUSTSTUDIO_REPO.into();
@@ -646,9 +726,167 @@ fn check_nexora_update(shutdown: &AtomicBool) -> Result<(String, bool), String> 
     let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
     Ok((remote_ref, update))
 }
+fn command_available(program: &str) -> bool {
+    Command::new(program).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+fn available_package_managers() -> Vec<PackageManager> {
+    let installed = [
+        (PackageManager::Pacman, "pacman"),
+        (PackageManager::Apt, "apt-get"),
+        (PackageManager::Dnf, "dnf"),
+        (PackageManager::Zypper, "zypper"),
+    ].into_iter().filter_map(|(manager, command)| command_available(command).then_some(manager)).collect::<Vec<_>>();
+    let os = fs::read_to_string("/etc/os-release").unwrap_or_default().to_lowercase();
+    let preferred = if os.contains("id=arch") || os.contains("id_like=arch") || os.contains("id=cachyos") { PackageManager::Pacman }
+        else if os.contains("id=ubuntu") || os.contains("id=debian") || os.contains("id_like=debian") { PackageManager::Apt }
+        else if ["id=fedora", "id=rhel", "id=centos", "id=rocky", "id=alma", "id_like=fedora"].iter().any(|id| os.contains(id)) { PackageManager::Dnf }
+        else if os.contains("id=opensuse") || os.contains("id_like=suse") { PackageManager::Zypper }
+        else { return installed; };
+    let mut ordered = Vec::with_capacity(installed.len());
+    if installed.contains(&preferred) { ordered.push(preferred); }
+    ordered.extend(installed.into_iter().filter(|manager| *manager != preferred));
+    ordered
+}
+fn system_install_plan(manager: PackageManager, package: &str) -> Result<String, String> {
+    let mut command = match manager {
+        PackageManager::Pacman => { let mut c = Command::new("pacman"); c.args(["-Sp", "--print-format", "%n %v", package]); c }
+        PackageManager::Apt => { let mut c = Command::new("apt-get"); c.args(["-s", "install", "--no-install-recommends", package]); c }
+        PackageManager::Dnf => { let mut c = Command::new("dnf"); c.args(["--assumeno", "install", package]); c }
+        PackageManager::Zypper => { let mut c = Command::new("zypper"); c.args(["--non-interactive", "install", "--dry-run", package]); c }
+    };
+    let output = command.output().map_err(|error| format!("Не удалось запросить план {}: {error}", manager.label()))?;
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)).trim().to_string();
+    let dry_run_abort = manager == PackageManager::Dnf && text.to_lowercase().contains("operation aborted");
+    if !output.status.success() && !dry_run_abort { return Err(format!("{} не смог рассчитать план для {package}: {}", manager.label(), if text.is_empty() { "проверьте подключённые репозитории" } else { text.as_str() })); }
+    if text.is_empty() || !text.to_lowercase().contains(&package.to_lowercase()) {
+        return Err(format!("{} не вернул проверяемый список изменений для {package}; установка остановлена", manager.label()));
+    }
+    Ok(text)
+}
+fn package_is_installed(manager: PackageManager, package: &str) -> bool {
+    if manager == PackageManager::Apt {
+        return Command::new("dpkg-query").args(["-W", "-f=${Status}", package]).output().is_ok_and(|output| {
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "install ok installed"
+        });
+    }
+    let mut command = match manager {
+        PackageManager::Pacman => { let mut c = Command::new("pacman"); c.args(["-Q", package]); c }
+        PackageManager::Dnf | PackageManager::Zypper => { let mut c = Command::new("rpm"); c.args(["-q", package]); c }
+        PackageManager::Apt => unreachable!(),
+    };
+    command.stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+fn package_install_confirmation(package: &str, app_name: &str) -> Result<PackageInstallConfirmation, String> {
+    let manager = available_package_managers().into_iter().next()
+        .ok_or_else(|| "Не найден поддерживаемый менеджер пакетов (pacman, apt, dnf или zypper)".to_string())?;
+    if !command_available("pkexec") { return Err("Не найден pkexec для запроса системных прав. Nexora не запускает пакетный менеджер без видимого подтверждения.".into()); }
+    if package_is_installed(manager, package) { return Err(format!("Пакет {package} уже установлен через {}", manager.label())); }
+    let plan = system_install_plan(manager, package)?;
+    Ok(PackageInstallConfirmation { manager, package: package.into(), app_name: app_name.into(), plan })
+}
+fn external_app_id(app: &AppEntry) -> Option<String> {
+    let output = Command::new("flatpak").args(["list", "--app", "--columns=application,name"]).output().ok()?;
+    if !output.status.success() { return None; }
+    let expected = flatpak_ref(app);
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        let (id, name) = line.split_once('\t').unwrap_or((line.trim(), ""));
+        (expected.is_some_and(|expected_id| id.trim() == expected_id)
+            || name.trim().eq_ignore_ascii_case(&app.name)
+            || id.to_lowercase().contains(&app.binary.to_lowercase()))
+            .then(|| id.trim().to_string())
+    })
+}
 fn app_is_installed(app: &AppEntry, paths: &AppPaths) -> bool {
+    if let Some(package) = system_package(app) {
+        return available_package_managers().into_iter().any(|manager| package_is_installed(manager, package));
+    }
+    if flatpak_ref(app).is_some() {
+        return external_app_id(app).is_some() || (app.name == "OBS Studio" && (is_executable_file(Path::new("/usr/bin/obs")) || available_package_managers().into_iter().any(|manager| package_is_installed(manager, "obs-studio"))));
+    }
+    if app.repo.starts_with("flatpak://") { return external_app_id(app).is_some(); }
     is_executable_file(&paths.launch_binary(app))
         && (pinned_branch(app).is_none() || paths.install_marker(app).is_file())
+}
+fn ensure_user_flatpak_remote(name: &str, descriptor_url: &str) -> Result<(), String> {
+    if !command_available("flatpak") { return Err("Flatpak не установлен. Установите его во вкладке «Система» и повторите попытку.".into()); }
+    let list = Command::new("flatpak").args(["remotes", "--user", "--columns=name,url"]).output()
+        .map_err(|error| format!("Не удалось проверить пользовательские Flatpak-репозитории: {error}"))?;
+    if !list.status.success() { return Err(format!("Не удалось получить список Flatpak-репозиториев: {}", String::from_utf8_lossy(&list.stderr))); }
+    let mut existing_url: Option<String> = None;
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let (remote_name, remote_url) = line.split_once('\t').or_else(|| line.split_once(' ')).unwrap_or((line.trim(), ""));
+        if remote_name.trim() == name { existing_url = Some(remote_url.trim().to_string()); break; }
+    }
+    if let Some(url) = existing_url {
+        let trusted = if name == "flathub" {
+            url.starts_with("https://flathub.org/") || url.starts_with("https://dl.flathub.org/")
+        } else { url == "oci+https://getartcraft.com" };
+        return if trusted { Ok(()) } else { Err(format!("Репозиторий «{name}» уже настроен на другой адрес ({url}); Nexora не заменяет существующие источники автоматически.")) };
+    }
+    let added = Command::new("flatpak").args(["remote-add", "--user", "--if-not-exists", name, descriptor_url]).output()
+        .map_err(|error| format!("Не удалось добавить официальный Flatpak-репозиторий: {error}"))?;
+    if !added.status.success() { return Err(format!("Не удалось добавить репозиторий {name}: {}{}", String::from_utf8_lossy(&added.stdout), String::from_utf8_lossy(&added.stderr))); }
+    Ok(())
+}
+fn install_flatpak_ref(app: &AppEntry, events: &Sender<Event>) -> Result<String, String> {
+    let app_id = flatpak_ref(app).ok_or_else(|| "Не настроен официальный Flatpak app ID".to_string())?;
+    if app.name != "OBS Studio" || app_id != "com.obsproject.Studio" {
+        return Err("Для этой записи не подтверждён официальный Flatpak из Flathub".into());
+    }
+    let _ = events.send(Event::Progress(app.name.clone(), 0.14, "Проверка официального Flathub для пользователя…".into()));
+    ensure_user_flatpak_remote("flathub", "https://flathub.org/repo/flathub.flatpakrepo")?;
+    let _ = events.send(Event::Progress(app.name.clone(), 0.38, "Установка официального OBS Studio из Flathub…".into()));
+    let install = Command::new("flatpak").args(["install", "--user", "--assumeyes", "--noninteractive", "flathub", app_id]).output()
+        .map_err(|error| format!("Не удалось запустить Flatpak: {error}"))?;
+    if !install.status.success() { return Err(format!("Flatpak не установил OBS Studio: {}{}", String::from_utf8_lossy(&install.stdout), String::from_utf8_lossy(&install.stderr))); }
+    external_app_id(app).map(|id| format!("OBS Studio установлен для пользователя из официального Flathub ({id}); ярлык добавляет Flatpak и он работает без Nexora"))
+        .ok_or_else(|| "Flatpak завершил установку, но OBS Studio не найден в пользовательском списке приложений".into())
+}
+fn download_release_asset(url: &str, file: &Path) -> Result<(), String> {
+    let result = if command_available("curl") {
+        Command::new("curl").args(["--fail", "--location", "--silent", "--show-error", "--output"]).arg(file).arg(url).output()
+    } else if command_available("wget") {
+        Command::new("wget").args(["--quiet", "--output-document"]).arg(file).arg(url).output()
+    } else { return Err("Для загрузки официального релиза нужен curl или wget; Nexora не использует сторонние зеркала".into()); };
+    let output = result.map_err(|error| format!("Не удалось запустить загрузчик: {error}"))?;
+    if output.status.success() { Ok(()) }
+    else { Err(format!("Официальный релиз не загружен: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))) }
+}
+fn sha256_file(file: &Path) -> Result<String, String> {
+    let use_sha256sum = command_available("sha256sum");
+    let output = if use_sha256sum { Command::new("sha256sum").arg(file).output() }
+    else if command_available("openssl") { Command::new("openssl").args(["dgst", "-sha256"]).arg(file).output() }
+    else { return Err("Не найден sha256sum или openssl для проверки SHA-256; файл не будет установлен".into()); };
+    let output = output.map_err(|error| format!("Не удалось проверить SHA-256: {error}"))?;
+    if !output.status.success() { return Err(format!("Не удалось вычислить SHA-256: {}", String::from_utf8_lossy(&output.stderr))); }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let digest = if use_sha256sum { stdout.split_whitespace().next() } else { stdout.split_whitespace().last() };
+    Ok(digest.unwrap_or("").to_string())
+}
+fn install_flatpak_release(app: &AppEntry, events: &Sender<Event>) -> Result<String, String> {
+    let (url, checksum) = flatpak_download(app).ok_or_else(|| "Для архитектуры этой системы не найден проверенный официальный Flatpak-релиз".to_string())?;
+    if !url.starts_with("https://github.com/storytold/") || checksum.len() != 64 || !checksum.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Ссылка или SHA-256 официального релиза не прошли встроенную проверку".into());
+    }
+    if !command_available("flatpak") { return Err("Flatpak не установлен. Nexora не сможет устанавливать приложения, пока Flatpak не появится в системе.".into()); }
+    let cache = dirs::cache_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("." )).join(".cache")).join("nexora/official-flatpak");
+    fs::create_dir_all(&cache).map_err(|error| format!("Не удалось создать кэш загрузок {}: {error}", cache.display()))?;
+    let file = cache.join(format!("{}.flatpak", safe_folder(&app.name).to_lowercase()));
+    let _ = events.send(Event::Progress(app.name.clone(), 0.12, "Загрузка официального Flatpak из GitHub…".into()));
+    if let Err(error) = download_release_asset(url, &file) { let _ = fs::remove_file(&file); return Err(error); }
+    let actual = match sha256_file(&file) {
+        Ok(digest) => digest,
+        Err(error) => { let _ = fs::remove_file(&file); return Err(error); }
+    };
+    if !actual.eq_ignore_ascii_case(checksum) { let _ = fs::remove_file(&file); return Err("SHA-256 официального файла не совпал; файл удалён и установка отменена".into()); }
+    let _ = events.send(Event::Progress(app.name.clone(), 0.42, "Настройка официального ArtCraft OCI-репозитория для пользователя…".into()));
+    ensure_user_flatpak_remote("artcraft-oci", "https://getartcraft.com/artcraft-oci.flatpakrepo")?;
+    let _ = events.send(Event::Progress(app.name.clone(), 0.55, "Установка приложения Flatpak для текущего пользователя…".into()));
+    let install = Command::new("flatpak").args(["install", "--user", "--assumeyes", "--noninteractive"]).arg(&file).output()
+        .map_err(|error| format!("Не удалось запустить Flatpak: {error}"))?;
+    if !install.status.success() { return Err(format!("Flatpak не установил приложение: {}{}", String::from_utf8_lossy(&install.stdout), String::from_utf8_lossy(&install.stderr))); }
+    external_app_id(app).map(|id| format!("Установлено независимо от Nexora через Flatpak ({id}); ярлык создаёт Flatpak для KDE. Файл установки оставлен в кэше: {}", file.display()))
+        .ok_or_else(|| "Flatpak завершился, но Nexora не обнаружила приложение в пользовательском списке. Проверьте меню KDE и `flatpak list --user --app`; исходный файл оставлен в кэше.".into())
 }
 fn unix_timestamp() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
@@ -905,7 +1143,7 @@ fn check_one_app_update(app: &AppEntry, paths: &AppPaths, cancel: &CancelSignal<
 fn run_update_checks(settings: &mut Settings, update_cache: &mut HashMap<String, bool>, paths: &AppPaths, events: &Sender<Event>, cancel: &CancelSignal<'_>, only: Option<AppEntry>) {
     let apps: Vec<AppEntry> = match only {
         Some(app) => vec![app],
-        None => settings.apps.iter().filter(|app| app_is_installed(app, paths)).cloned().collect(),
+        None => settings.apps.iter().filter(|app| !is_external_catalog_app(app) && !is_archived_catalog_app(app) && app_is_installed(app, paths)).cloned().collect(),
     };
     let names = apps.iter().map(|app| app.name.clone()).collect::<Vec<_>>();
     let total = apps.len();
@@ -1506,6 +1744,16 @@ fn process_job(job: Job, settings: &mut Settings, update_cache: &mut HashMap<Str
         Job::CheckUpdate(app) => run_update_checks(settings, update_cache, paths, events, &cancel, Some(app)),
         Job::InspectApp(app) => { let info = collect_app_info(&app, paths, None); let _ = events.send(Event::AppInfoReady(info)); }
         Job::Install(app) => {
+            if system_package(&app).is_some() {
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Для системного пакета Nexora сначала должна показать состав изменений и получить подтверждение".into()));
+            } else if flatpak_ref(&app).is_some() || app.repo.starts_with("flatpak://") {
+                let _ = events.send(Event::Progress(app.name.clone(), 0.06, "Проверка официального источника и подготовка Flatpak…".into()));
+                let result = if flatpak_ref(&app).is_some() { install_flatpak_ref(&app, events) } else { install_flatpak_release(&app, events) };
+                match result {
+                    Ok(message) => { let _ = events.send(Event::Finished(app.name.clone(), true, message)); }
+                    Err(error) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Установка не завершена: {error}"))); }
+                }
+            } else {
             if !settings.apps.iter().any(|item| item.repo == app.repo) { settings.apps.push(app.clone()); save_settings(settings, paths); }
             let target = paths.app(&app);
             let target_existed = target.exists();
@@ -1551,6 +1799,7 @@ fn process_job(job: Job, settings: &mut Settings, update_cache: &mut HashMap<Str
                 Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Выбрана ветка с Cargo.toml: {branch} ({revision})")); let _ = events.send(Event::Progress(app.name.clone(), 0.18, "Сборка программы…".into())); build_app(&app, paths, settings.native_cpu, events, &cancel); }
                 Err(error) => { send_log(events, paths, &app.name, error.clone()); let _ = events.send(Event::Finished(app.name.clone(), false, format!("Установка не выполнена: {error}"))); }
             }
+            }
         }
         Job::Update(app) => {
             let source = paths.app(&app);
@@ -1586,6 +1835,10 @@ build_app(&app, paths, settings.native_cpu, events, &cancel);
             }
         }
         Job::Remove(app) => {
+            if is_external_catalog_app(&app) {
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Это приложение обслуживается системным пакетным менеджером или Flatpak; Nexora не удаляет внешние пакеты при удалении записи".into()));
+                return;
+            }
             let source = paths.app(&app);
             let protected_roots = [&paths.root, &paths.apps, &paths.bin, &paths.projects, &paths.media, &paths.config, &paths.logs];
             let collides_with_other_app = settings.apps.iter().any(|other| {
@@ -1612,6 +1865,21 @@ build_app(&app, paths, settings.native_cpu, events, &cancel);
             }
         }
         Job::Launch(app) => {
+            if flatpak_ref(&app).is_some() || app.repo.starts_with("flatpak://") {
+                if let Some(app_id) = external_app_id(&app) {
+                    let mut command = Command::new("flatpak");
+                    command.args(["run", app_id.as_str()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                    match spawn_reaped(command) {
+                        Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Приложение запущено; оно работает независимо от Nexora".into())); }
+                        Err(error) => { let _ = events.send(Event::Finished(app.name.clone(), false, format!("Не удалось запустить приложение через Flatpak: {error}"))); }
+                    }
+                    return;
+                }
+                if app.repo.starts_with("flatpak://") {
+                    let _ = events.send(Event::Finished(app.name.clone(), false, "Установка Flatpak не обнаружена в профиле пользователя".into()));
+                    return;
+                }
+            }
             let binary = paths.launch_binary(&app);
             let inspection = inspect_binary_dependencies(&binary);
             let missing = inspection.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing);
@@ -1655,17 +1923,35 @@ build_app(&app, paths, settings.native_cpu, events, &cancel);
         }
         Job::ScanWorkspace => { let _ = events.send(Event::WorkspaceScanned(workspace_items(paths))); }
         Job::CheckSystem => { let _ = events.send(Event::SystemChecked(SystemInfo::collect())); }
-        Job::InstallPackage(package) => {
-            match Command::new("pkexec").arg("pacman").arg("-S").arg("--noconfirm").arg(&package).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-                Ok(mut child) => {
-                    let _ = events.send(Event::Notice(format!("Устанавливается пакет {package}…")));
-                    let success = child.wait().is_ok_and(|status| status.success());
-                    let _ = events.send(Event::PackageFinished(package, success));
-                }
+        Job::PlanPackage(package, app_name) => {
+            let plan = package_install_confirmation(&package, &app_name);
+            let _ = events.send(Event::PackagePlanReady(package, plan));
+        }
+        Job::InstallPackage(confirmation) => {
+            let package = confirmation.package.as_str();
+            let current_plan = match system_install_plan(confirmation.manager, package) {
+                Ok(plan) => plan,
                 Err(error) => {
-                    let _ = events.send(Event::Notice(format!("Не удалось запустить установку пакета: {error}")));
-                    let _ = events.send(Event::PackageFinished(package, false));
+                    let _ = events.send(Event::PackageFinished(package.to_string(), false, format!("Не удалось повторно проверить план {}: {error}", confirmation.manager.label())));
+                    return;
                 }
+            };
+            if current_plan != confirmation.plan {
+                send_log(events, paths, package, format!("План установки изменился после подтверждения. Новый план:\n{current_plan}\n\nУстановка остановлена. Проверьте новый план и подтвердите ещё раз."));
+                let _ = events.send(Event::PackageFinished(package.to_string(), false, format!("План установки {package} изменился; ничего не установлено. Проверьте журнал и подтвердите новый план ещё раз.")));
+                return;
+            }
+            let _ = events.send(Event::Notice(format!("Запущен подтверждённый запрос {} на установку {package}…", confirmation.manager.label())));
+            let mut command = Command::new("pkexec");
+            match confirmation.manager {
+                PackageManager::Pacman => { command.args(["pacman", "-S", "--needed", "--noconfirm", package]); }
+                PackageManager::Apt => { command.args(["apt-get", "install", "-y", "--no-install-recommends", package]).env("DEBIAN_FRONTEND", "noninteractive"); }
+                PackageManager::Dnf => { command.args(["dnf", "install", "-y", package]); }
+                PackageManager::Zypper => { command.args(["zypper", "--non-interactive", "install", package]); }
+            }
+            match stream_command(command, package, paths, events, "Установка системного пакета (вывод отображается в журнале)…", &cancel) {
+                Ok(()) => { let _ = events.send(Event::PackageFinished(package.to_string(), true, format!("Пакет {package} установлен"))); }
+                Err(error) => { let _ = events.send(Event::PackageFinished(package.to_string(), false, format!("Установка {package} не выполнена: {error}. Подробности — в открытом журнале"))); }
             }
         }
         Job::OpenApp(app) => {
@@ -1748,6 +2034,12 @@ fn description(name: &str) -> &'static str {
         "NexoraGrab" => "Загрузка видео и музыки по ссылке в 4K и MP3",
         "NexoraConvert" => "Конвертер и сжатие видео, аудио и фото",
         "RUSTSTUDIO-IDE" => "IDE для Python и редактирования текстовых файлов",
+        "OBS Studio" => "Запись видео и прямые трансляции · официальный Flatpak из Flathub",
+        "VLC" => "Универсальный медиаплеер · пакетный менеджер Linux",
+        "WordCraft" => "Текстовый редактор DOCX · разработка; самостоятельный Flatpak",
+        "PdfCraft" => "Работа с PDF · ранняя alpha; самостоятельный Flatpak",
+        "GridCraft" => "Электронные таблицы XLSX · разработка; самостоятельный Flatpak",
+        "DeckCraft" => "Презентации PPTX · разработка/alpha; самостоятельный Flatpak",
         _ => "Приложение из каталога Nexora",
     }
 }
@@ -1929,7 +2221,7 @@ impl SystemInfo {
             if command_exists("vainfo") && Command::new("vainfo").args(["--display", "drm", "--device", "/dev/dri/renderD128"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success()) { "VA-API работает на /dev/dri/renderD128".to_string() }
             else { "Устройство /dev/dri/renderD128 найдено; проверка VA-API не пройдена".to_string() }
         } else { "Устройство VA-API не найдено".to_string() };
-        let tools = [("ffmpeg", "ffmpeg"), ("ffprobe", "ffmpeg"), ("wf-recorder", "wf-recorder"), ("pactl", "libpulse"), ("yt-dlp", "yt-dlp"), ("cargo", "rust"), ("gh", "github-cli")].into_iter().map(|(name, package)| ToolStatus { name: name.into(), package: package.into(), available: command_exists(name) }).collect();
+        let tools = [("Flatpak", "flatpak"), ("ffmpeg", "ffmpeg"), ("ffprobe", "ffmpeg"), ("wf-recorder", "wf-recorder"), ("pactl", "libpulse"), ("yt-dlp", "yt-dlp"), ("cargo", "rust"), ("gh", "github-cli")].into_iter().map(|(name, package)| ToolStatus { name: name.into(), package: package.into(), available: command_exists(if name == "Flatpak" { "flatpak" } else { name }) }).collect();
         Self { cpu, gpu, memory, disk, vaapi, wayland, pipewire, tools }
     }
 }
@@ -1949,6 +2241,7 @@ fn brand_mark(ui: &mut egui::Ui) {
 struct Nexora {
     settings: Settings,
     paths: AppPaths,
+    package_manager: Option<PackageManager>,
     states: HashMap<String, AppState>,
     jobs: Sender<Job>,
     events: Receiver<Event>,
@@ -1960,7 +2253,7 @@ struct Nexora {
     icons: HashMap<String, Option<egui::TextureHandle>>,
     show_logs: Option<String>,
     app_info: Option<AppInfo>,
-    confirm_package: Option<(String, String)>,
+    confirm_package: Option<PackageInstallConfirmation>,
     add_repo: String,
     add_name: String,
     add_binary: String,
@@ -1982,6 +2275,7 @@ struct Nexora {
 impl Nexora {
     fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, event_sender: Sender<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>, operations: Arc<OperationRegistry>) -> Self {
         let mut settings = load_settings(&paths);
+        let package_manager = available_package_managers().first().copied();
         paths.ensure();
         for app in &settings.apps { let _ = fs::create_dir_all(paths.project(app)); }
         save_settings(&settings, &paths);
@@ -1994,7 +2288,7 @@ impl Nexora {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, app_info: None, confirm_package: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, update_check: UpdateCheckUi::default(), system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown, operations }
+        Self { settings, paths, package_manager, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, app_info: None, confirm_package: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, update_check: UpdateCheckUi::default(), system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown, operations }
     }
     fn enqueue_job(&mut self, job: Job) -> bool {
         let operation_name = job.operation_app_name().map(str::to_string);
@@ -2016,6 +2310,12 @@ impl Nexora {
             }
         }
     }
+    fn request_package_confirmation(&mut self, package: &str, app_name: &str) {
+        if !self.pending_packages.insert(package.to_string()) { return; }
+        if self.enqueue_job(Job::PlanPackage(package.to_string(), app_name.to_string())) {
+            self.notice = format!("Рассчитываю план {} для пакета {package}…", self.package_manager.map(PackageManager::label).unwrap_or("пакетного менеджера"));
+        } else { self.pending_packages.remove(package); }
+    }
     fn request_update_check(&mut self, only: Option<AppEntry>) {
         if self.update_check.running {
             self.notice = "Проверка обновлений уже выполняется".into();
@@ -2024,9 +2324,9 @@ impl Nexora {
         let single = only.is_some();
         let apps: Vec<AppEntry> = match only.as_ref() {
             Some(app) => self.settings.apps.iter().find(|item| item.name == app.name && item.repo == app.repo)
-                .filter(|item| self.states.get(&item.name).is_some_and(|state| state.installed))
+                .filter(|item| !is_external_catalog_app(item) && !is_archived_catalog_app(item) && self.states.get(&item.name).is_some_and(|state| state.installed))
                 .cloned().into_iter().collect(),
-            None => self.settings.apps.iter().filter(|item| self.states.get(&item.name).is_some_and(|state| state.installed)).cloned().collect(),
+            None => self.settings.apps.iter().filter(|item| !is_external_catalog_app(item) && !is_archived_catalog_app(item) && self.states.get(&item.name).is_some_and(|state| state.installed)).cloned().collect(),
         };
         if apps.is_empty() {
             self.notice = if single { "Эта программа не отмечена как установленная".into() } else { "Нет установленных программ для проверки".into() };
@@ -2123,11 +2423,13 @@ impl Nexora {
         self.add_dialog_open = false;
     }
     fn filtered(&self, app: &AppEntry) -> bool {
+        if is_archived_catalog_app(app) { return false; }
         let query = self.search.to_lowercase();
         query.is_empty() || app.name.to_lowercase().contains(query.as_str()) || description(&app.name).to_lowercase().contains(query.as_str())
     }
     fn app_card(&mut self, ui: &mut egui::Ui, app: AppEntry) {
         let state = self.states.get(&app.name).cloned().unwrap_or_default();
+        let package_pending = system_package(&app).is_some_and(|package| self.pending_packages.contains(package));
         let source_exists = self.paths.app(&app).join(".git").exists();
         let texture = self.load_icon(ui.ctx(), &app);
         let card_response = egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
@@ -2148,23 +2450,51 @@ impl Nexora {
                     ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0), |ui| {
                         if ui.button("Информация о программе").clicked() { let _ = self.enqueue_job(Job::InspectApp(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(state.installed && !state.busy, egui::Button::new(format!("{}  Запустить", egui_phosphor::regular::PLAY))).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
-                        if ui.add_enabled(state.installed && !state.busy && !self.update_check.running, egui::Button::new(format!("{}  Проверить обновление", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { self.request_update_check(Some(app.clone())); ui.close_menu(); }
+                        if ui.add_enabled(state.installed && !state.busy && !self.update_check.running && !is_external_catalog_app(&app), egui::Button::new(format!("{}  Проверить обновление", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { self.request_update_check(Some(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(source_exists && !state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.enqueue_job(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.enqueue_job(Job::OpenProject(app.clone())); ui.close_menu(); }
-                        if ui.add_enabled(state.installed, egui::Button::new(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP))).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык приложения…".into(); } ui.close_menu(); }
+                        if ui.add_enabled(state.installed && !is_external_catalog_app(&app), egui::Button::new(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP))).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык приложения…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Показать лог сборки", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
-                        if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Удалить программу", egui_phosphor::regular::TRASH))).clicked() { if self.enqueue_job(Job::Remove(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); } ui.close_menu(); }
+                        if ui.add_enabled(!state.busy && !is_external_catalog_app(&app), egui::Button::new(format!("{}  Удалить программу", egui_phosphor::regular::TRASH))).clicked() { if self.enqueue_job(Job::Remove(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); } ui.close_menu(); }
+                        if let Some(url) = official_source_url(&app) {
+                            if ui.button("Открыть официальный источник").clicked() { let _ = self.enqueue_job(Job::OpenPath(PathBuf::from(url))); ui.close_menu(); }
+                        }
                     });
                 });
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("От Nexora · ").small().color(egui::Color32::from_rgb(145, 152, 165)));
+            ui.horizontal_wrapped(|ui| {
+                let origin = if system_package(&app).is_some() {
+                    self.package_manager.map(|manager| format!("Системный пакет · {}", manager.label())).unwrap_or_else(|| "Пакетный менеджер не найден".into())
+                } else if flatpak_ref(&app).is_some() { "Официальный Flatpak из Flathub · установка для пользователя".into() }
+                else if app.repo.starts_with("flatpak://") { "Официальный самостоятельный Flatpak · установка для пользователя".into() }
+                else { "Сборка Nexora".into() };
+                ui.label(egui::RichText::new(format!("{origin} · ")).small().color(egui::Color32::from_rgb(145, 152, 165)));
                 if state.update { ui.label(egui::RichText::new("Обновление доступно").small().color(egui::Color32::from_rgb(248, 160, 69))); }
-                else if state.installed { ui.label(egui::RichText::new("Установлена · v0.1.0").small().color(egui::Color32::from_rgb(104, 207, 144))); }
+                else if state.installed {
+                    let status = if is_external_catalog_app(&app) { "Установлено отдельно от Nexora" } else { "Установлено · доступно из каталога Nexora" };
+                    ui.label(egui::RichText::new(status).small().color(egui::Color32::from_rgb(104, 207, 144)));
+                }
                 else { ui.label(egui::RichText::new("Готово к установке").small().color(egui::Color32::from_rgb(81, 195, 220))); }
             });
+            if let Some(version) = official_version(&app) {
+                ui.label(egui::RichText::new(format!("Версия: {version}")).small().color(egui::Color32::from_rgb(125, 135, 153)));
+            }
+            if let Some(guide) = official_install_guide(&app) {
+                ui.horizontal_wrapped(|ui| {
+                    let guidance = if flatpak_download(&app).is_some() { "Standalone для пользователя; Nexora настраивает официальный ArtCraft remote. Сам Flatpak при необходимости установите во вкладке «Система»." } else { "Официальный Flatpak; Nexora настраивает Flathub для пользователя. Сам Flatpak при необходимости установите во вкладке «Система»." };
+                    ui.label(egui::RichText::new(guidance).small().color(egui::Color32::from_rgb(125, 135, 153)));
+                    ui.hyperlink_to(if flatpak_download(&app).is_some() { "Инструкция Linux" } else { "Flathub" }, guide);
+                });
+            }
+            if let (Some(license), Some(source_url)) = (official_license(&app), official_source_url(&app)) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("Лицензия: {license}")).small().color(egui::Color32::from_rgb(125, 135, 153)));
+                    ui.hyperlink_to("Источник", source_url);
+                    if let Some(package_url) = arch_package_url(&app) { ui.hyperlink_to("Arch package", package_url); }
+                });
+            }
             let size_label = ui.label(egui::RichText::new(format!("Исполняемый файл: {} · Коммит {}", if state.disk_size > 0 { human_size(state.disk_size) } else { "Неизвестно".into() }, if state.last_commit.is_empty() { "—" } else { state.last_commit.as_str() })).small().color(egui::Color32::from_rgb(125, 135, 153)));
             size_label.on_hover_text("На карточке указан размер только основного исполняемого файла Nexora. Другие установленные файлы и исходники можно посмотреть в «Информация о программе». Общие системные библиотеки сюда не включены.");
             if state.busy {
@@ -2193,8 +2523,8 @@ impl Nexora {
                 });
             }
             ui.add_space(9.0);
-            let (label, color, job) = if state.busy {
-                ("Выполняется…", egui::Color32::from_rgb(47, 57, 76), None)
+            let (label, color, job) = if state.busy || package_pending {
+                ("Подготовка…", egui::Color32::from_rgb(47, 57, 76), None)
             } else if state.update {
                 ("Обновить", egui::Color32::from_rgb(178, 101, 38), Some(Job::Update(app.clone())))
             } else if state.installed {
@@ -2207,11 +2537,22 @@ impl Nexora {
             let response = ui.add_sized([ui.available_width(), 33.0], egui::Button::new(label).fill(color).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 63, 77))));
             if response.clicked() {
                 if let Some(job) = job {
-                    let is_build_job = matches!(&job, &Job::Install(_) | &Job::Update(_) | &Job::Build(_));
-                    let status = if matches!(&job, &Job::Install(_)) { "Клонирование…" } else { "Сборка программы (cargo build --release)…" };
-                    if self.enqueue_job(job) && is_build_job {
-                        let state = self.states.entry(app.name.clone()).or_default();
-                        state.busy = true; state.error = false; state.status = status.into();
+                    if let Job::Install(ref installing) = job {
+                        if let Some(package) = system_package(installing) {
+                            self.request_package_confirmation(package, &installing.name);
+                        } else {
+                            let status = if flatpak_download(installing).is_some() { "Загрузка и установка официальной версии Flatpak…" } else { "Клонирование…" };
+                            if self.enqueue_job(job) {
+                                let state = self.states.entry(app.name.clone()).or_default();
+                                state.busy = true; state.error = false; state.status = status.into();
+                            }
+                        }
+                    } else {
+                        let is_build_job = matches!(&job, &Job::Update(_) | &Job::Build(_));
+                        if self.enqueue_job(job) && is_build_job {
+                            let state = self.states.entry(app.name.clone()).or_default();
+                            state.busy = true; state.error = false; state.status = "Сборка программы (cargo build --release)…".into();
+                        }
                     }
                 }
             }
@@ -2321,7 +2662,7 @@ impl Nexora {
         ui.add_space(10.0);
         let mut refresh = false;
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("СИСТЕМА CACHYOS").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
+            ui.label(egui::RichText::new("СИСТЕМА LINUX").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
             refresh = ui.button(format!("{} Проверить систему", egui_phosphor::regular::ARROW_CLOCKWISE)).clicked();
         });
         if refresh && !self.system_check_pending {
@@ -2349,16 +2690,17 @@ impl Nexora {
                         ui.label(egui::RichText::new(icon).size(20.0).color(color));
                         ui.vertical(|ui| { ui.label(egui::RichText::new(&tool.name).strong()); ui.label(egui::RichText::new(format!("{} · {state}", tool.package)).small().color(color)); });
                         let pending = self.pending_packages.contains(&tool.package);
-                        if !tool.available && ui.add_enabled(!pending, egui::Button::new(if pending { "Устанавливается…" } else { "Установить" })).clicked() {
-                            let package = tool.package.clone();
-                            if self.enqueue_job(Job::InstallPackage(package.clone())) { self.pending_packages.insert(package); }
+                        let manager = self.package_manager;
+                        let package_supported = manager.is_some() && (tool.package == "flatpak" || manager == Some(PackageManager::Pacman));
+                        if !tool.available && package_supported && ui.add_enabled(!pending, egui::Button::new(if pending { "Устанавливается…" } else { "Установить" })).clicked() {
+                            self.request_package_confirmation(&tool.package, &tool.name);
                         }
                     });
                 });
             }
         });
         ui.add_space(8.0);
-        ui.label(egui::RichText::new("Установка пакетов выполняется через системное подтверждение pkexec и pacman.").small().color(egui::Color32::GRAY));
+        ui.label(egui::RichText::new("Flatpak можно установить через доступный пакетный менеджер. Список остальных инструментов содержит пакетные имена Arch/CachyOS; для них Nexora не подставляет неподтверждённые имена в другой дистрибутив.").small().color(egui::Color32::GRAY));
     }
     fn architecture_page(&mut self, ui: &mut egui::Ui) {
         ui.add_space(16.0);
@@ -2395,7 +2737,7 @@ impl Nexora {
             ui.label(egui::RichText::new("Дополнительно").strong());
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Проверить систему CachyOS").clicked() { self.page = 3; }
+                if ui.button("Проверить систему").clicked() { self.page = 3; }
                 if ui.button("Папки Nexora").clicked() { self.page = 4; }
                 if ui.button("Добавить программу из GitHub").clicked() { self.page = 0; self.add_dialog_open = true; }
                 let check_label = if self.self_update_busy { "Проверка Nexora…" } else { "Проверить обновление Nexora" };
@@ -2502,13 +2844,22 @@ impl eframe::App for Nexora {
                 Event::SelfUpdateCompleted(update) => { self.self_update = update; self.self_update_busy = false; },
                 Event::WorkspaceScanned(items) => { self.workspace_cache = items; self.workspace_scanned = true; self.workspace_loading = false; },
                 Event::SystemChecked(info) => { self.system_info = info; self.system_checked = true; self.system_check_pending = false; },
-                Event::PackageFinished(package, success) => {
+                Event::PackagePlanReady(package, result) => {
                     self.pending_packages.remove(&package);
+                    match result {
+                        Ok(confirmation) => self.confirm_package = Some(confirmation),
+                        Err(error) => self.notice = error,
+                    }
+                }
+                Event::PackageFinished(package, success, message) => {
+                    self.pending_packages.remove(&package);
+                    self.states.remove(&package);
                     self.system_checked = false;
-                    self.notice = if success { format!("Пакет {package} установлен") } else { format!("Не удалось установить пакет {package}") };
+                    self.notice = message;
                     if success {
                         if let Some(app) = self.app_info.as_ref().map(|info| info.app.clone()) { let _ = self.enqueue_job(Job::InspectApp(app)); }
                     }
+                    let _ = self.enqueue_job(Job::Scan);
                 },
                 Event::Notice(message) => self.notice = message,
             }
@@ -2631,12 +2982,12 @@ impl eframe::App for Nexora {
                             ui.label(egui::RichText::new(status).color(color));
                             ui.strong(&dependency.component);
                             ui.label(format!("({}) — {}", dependency.library, dependency.purpose));
-                            if let Some(package) = &dependency.package { ui.label(egui::RichText::new(format!("Пакет CachyOS/Arch: {package}")).small()); }
+                            if let Some(package) = &dependency.package { ui.label(egui::RichText::new(format!("Подсказка для Arch/CachyOS: {package}")).small()); }
                         });
                     }
                     if !info.dependencies.packages.is_empty() {
                         ui.separator();
-                        ui.strong("Пакеты pacman");
+                        ui.strong("Подсказки пакетов Arch/CachyOS");
                         for package in &info.dependencies.packages {
                             ui.horizontal_wrapped(|ui| {
                                 let installed = if !package.checked { "не удалось проверить" } else if package.installed { "установлен" } else { "не найден" };
@@ -2644,8 +2995,9 @@ impl eframe::App for Nexora {
                                 if let Some(size) = &package.installed_size { ui.label(format!("размер системного пакета: {size}")); }
                                 let has_missing = info.dependencies.components.iter().any(|dependency| dependency.status == DependencyStatus::Missing && dependency.package.as_deref() == Some(package.name.as_str()));
                                 let pending = self.pending_packages.contains(&package.name);
-                                if has_missing && !package.installed && ui.add_enabled(!pending, egui::Button::new(if pending { "Установка…" } else { "Установить пакет…" })).clicked() {
-                                    self.confirm_package = Some((package.name.clone(), info.app.name.clone()));
+                                let can_install_here = self.package_manager == Some(PackageManager::Pacman);
+                                if has_missing && !package.installed && can_install_here && ui.add_enabled(!pending, egui::Button::new(if pending { "Установка…" } else { "Установить пакет…" })).clicked() {
+                                    self.request_package_confirmation(&package.name, &info.app.name);
                                 }
                             });
                         }
@@ -2654,14 +3006,19 @@ impl eframe::App for Nexora {
             });
             if !open { self.app_info = None; }
         }
-        if let Some((package, app_name)) = self.confirm_package.clone() {
+        if let Some(confirmation) = self.confirm_package.clone() {
             let mut open = true;
             egui::Window::new("Подтверждение установки системного пакета").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(format!("Установить пакет {package} для проверки/запуска программы {app_name}?") );
-                ui.label("Будет запущен системный запрос прав администратора (pkexec/pacman). Пакет общий для системы и может использоваться другими программами. Nexora не удаляет системные пакеты при удалении приложений.");
+                ui.label(format!("Установить пакет {} для программы {}?", confirmation.package, confirmation.app_name));
+                ui.label(format!("План {}, рассчитанный сейчас:", confirmation.manager.label()));
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| { ui.label(egui::RichText::new(&confirmation.plan).monospace()); });
+                ui.label("После подтверждения Nexora повторно сверит план и только при его совпадении запросит административное подтверждение через pkexec. Системные пакеты не удаляются вместе с приложением.");
                 ui.horizontal(|ui| {
                     if ui.button("Установить пакет").clicked() {
-                        if self.enqueue_job(Job::InstallPackage(package.clone())) { self.pending_packages.insert(package.clone()); }
+                        if self.enqueue_job(Job::InstallPackage(confirmation.clone())) {
+                            self.pending_packages.insert(confirmation.package.clone());
+                            self.show_logs = Some(confirmation.package.clone());
+                        }
                         self.confirm_package = None;
                     }
                     if ui.button("Отмена").clicked() { self.confirm_package = None; }
@@ -2714,8 +3071,37 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundled_icon_bytes, description, explain_git_fetch_error, install_executables_atomically, install_executables_atomically_with, is_executable_file, operation_install_succeeded, redact_git_credentials, pinned_branch, replace_executable, safe_folder, OperationRegistry, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
+    use super::{bundled_icon_bytes, description, explain_git_fetch_error, flatpak_download, flatpak_ref, is_archived_catalog_app, official_license, official_source_url, install_executables_atomically, install_executables_atomically_with, is_executable_file, operation_install_succeeded, system_package, redact_git_credentials, pinned_branch, replace_executable, safe_folder, AppEntry, OperationRegistry, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
     use std::{fs, path::Path, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn requested_catalog_apps_have_official_sources_and_license_metadata() {
+        let apps = Settings::default().apps;
+        for name in ["OBS Studio", "VLC", "WordCraft", "PdfCraft", "GridCraft", "DeckCraft"] {
+            let app = apps.iter().find(|app| app.name == name).expect("requested app is in the catalog");
+            assert!(official_source_url(app).is_some(), "{name} source URL");
+            assert!(official_license(app).is_some(), "{name} license");
+        }
+        assert_eq!(flatpak_ref(apps.iter().find(|app| app.name == "OBS Studio").unwrap()), Some("com.obsproject.Studio"));
+        assert_eq!(system_package(apps.iter().find(|app| app.name == "VLC").unwrap()), Some("vlc"));
+        for name in ["WordCraft", "PdfCraft", "GridCraft", "DeckCraft"] {
+            let app = apps.iter().find(|app| app.name == name).unwrap();
+            if cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") {
+                let (url, sha256) = flatpak_download(app).expect("standalone Flatpak is configured");
+                assert!(url.starts_with("https://github.com/storytold/"));
+                assert_eq!(sha256.len(), 64);
+                assert!(sha256.chars().all(|c| c.is_ascii_hexdigit()));
+            } else { assert!(flatpak_download(app).is_none()); }
+        }
+    }
+
+    #[test]
+    fn legacy_nexora_apps_are_not_added_to_the_default_catalog() {
+        let apps = Settings::default().apps;
+        for app in apps.iter().filter(|app| is_archived_catalog_app(app)) { panic!("archived app {} remains in the default catalog", app.name); }
+        let legacy = AppEntry { name: "NexoraPlay".into(), repo: "kept".into(), binary: "kept".into() };
+        assert!(is_archived_catalog_app(&legacy));
+    }
 
     #[test]
     fn folder_names_support_russian_text() {

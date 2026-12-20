@@ -25,7 +25,7 @@ cat > "$TMP_DESKTOP" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Nexora
-Comment=Центр приложений для Arch Linux и CachyOS
+Comment=Кросс-дистрибутивный центр приложений для Linux
 Exec="$APP_BIN"
 Icon=nexora
 Terminal=false

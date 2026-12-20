@@ -2,7 +2,7 @@
 name = "nexora"
 version = "0.1.0"
 edition = "2021"
-description = "Центр приложений для Arch Linux и CachyOS"
+description = "Кросс-дистрибутивный центр приложений для Linux"
 
 [[bin]]
 name = "nexora"
