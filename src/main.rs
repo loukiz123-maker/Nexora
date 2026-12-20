@@ -1013,6 +1013,7 @@ struct Nexora {
     add_repo: String,
     add_name: String,
     add_binary: String,
+    add_dialog_open: bool,
     search: String,
     notice: String,
     self_update: bool,
@@ -1040,7 +1041,7 @@ impl Nexora {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
+        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
     }
     fn enqueue_job(&mut self, job: Job) -> bool {
         match self.jobs.try_send(job) {
@@ -1086,7 +1087,8 @@ impl Nexora {
         if self.settings.apps.iter().any(|item| item.binary == app.binary) { self.notice = "Приложение с таким именем исполняемого файла уже добавлено".into(); return; }
         self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths);
         if self.enqueue_job(Job::Install(app)) { self.notice = "Установка приложения запущена".into(); }
-        self.page = 1;
+        self.page = 0;
+        self.add_dialog_open = false;
     }
     fn filtered(&self, app: &AppEntry) -> bool {
         let query = self.search.to_lowercase();
@@ -1110,8 +1112,7 @@ impl Nexora {
                     ui.add(egui::Label::new(egui::RichText::new(description(&app.name)).small().color(egui::Color32::from_rgb(157, 164, 178))).truncate());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    let dots = ui.button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0));
-                    dots.context_menu(|ui| {
+                    ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0), |ui| {
                         if ui.button(format!("{}  Запустить", egui_phosphor::regular::PLAY)).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
                         if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.enqueue_job(Job::OpenApp(app.clone())); ui.close_menu(); }
@@ -1180,19 +1181,25 @@ impl Nexora {
         });
         ui.add_space(10.0);
     }
-    fn add_page(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(18.0);
-        ui.label(egui::RichText::new("Добавить приложение из GitHub").size(20.0).strong());
-        ui.label(egui::RichText::new("Укажите публичный репозиторий с проектом Rust и исполняемым файлом.").color(egui::Color32::from_rgb(160, 167, 180)));
-        ui.add_space(15.0);
-        egui::Frame::group(ui.style()).inner_margin(20.0).show(ui, |ui| {
-            ui.set_max_width(700.0);
-            ui.label("Репозиторий (owner/repo или HTTPS-ссылка)"); ui.text_edit_singleline(&mut self.add_repo);
-            ui.add_space(9.0); ui.label("Название приложения"); ui.text_edit_singleline(&mut self.add_name);
-            ui.add_space(9.0); ui.label("Имя исполняемого файла"); ui.text_edit_singleline(&mut self.add_binary);
-            ui.add_space(15.0);
-            if ui.add(egui::Button::new("Добавить и установить").fill(egui::Color32::from_rgb(45, 88, 154))).clicked() { self.add_app(); }
-        });
+    fn add_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.add_dialog_open;
+        let mut submitted = false;
+        egui::Window::new("Добавить приложение из GitHub")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Укажите публичный репозиторий с проектом Rust и исполняемым файлом.").color(egui::Color32::from_rgb(160, 167, 180)));
+                ui.add_space(12.0);
+                ui.label("Репозиторий (owner/repo или HTTPS-ссылка)"); ui.text_edit_singleline(&mut self.add_repo);
+                ui.add_space(8.0); ui.label("Название приложения"); ui.text_edit_singleline(&mut self.add_name);
+                ui.add_space(8.0); ui.label("Имя исполняемого файла"); ui.text_edit_singleline(&mut self.add_binary);
+                ui.add_space(12.0);
+                if ui.add(egui::Button::new("Добавить и установить").fill(egui::Color32::from_rgb(45, 88, 154))).clicked() { submitted = true; }
+            });
+        self.add_dialog_open = open && !submitted;
+        if submitted { self.add_app(); }
     }
     fn workspace_card(&mut self, ui: &mut egui::Ui, item: WorkspaceItem) {
         let studio = self.settings.apps.iter().find(|app| app.name == "NexoraStudio").cloned();
@@ -1323,6 +1330,17 @@ impl Nexora {
             ui.checkbox(&mut self.settings.native_cpu, "Оптимизировать сборки для процессора (target-cpu=native)");
             ui.add_space(14.0);
             if ui.button("Сохранить настройки").clicked() { save_settings(&self.settings, &self.paths); let _ = self.enqueue_job(Job::SaveSettings(self.settings.clone())); self.notice = "Настройки сохранены".into(); }
+            ui.add_space(16.0);
+            ui.separator();
+            ui.label(egui::RichText::new("Дополнительно").strong());
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Проверить систему CachyOS").clicked() { self.page = 3; }
+                if ui.button("Папки Nexora").clicked() { self.page = 4; }
+                if ui.button("Добавить программу из GitHub").clicked() { self.page = 0; self.add_dialog_open = true; }
+                let label = if self.self_update { "Обновить Nexora" } else { "Проверить обновление Nexora" };
+                if ui.add_enabled(!self.self_update_busy, egui::Button::new(label)).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
+            });
         });
     }
 }
@@ -1393,11 +1411,9 @@ impl eframe::App for Nexora {
                     brand_mark(ui);
                     ui.label(egui::RichText::new("NEXORA").size(21.0).strong().color(egui::Color32::from_rgb(227, 232, 246)));
                     ui.add_space(12.0);
-                    let tabs = [(0, "Приложения"), (1, "Установленные"), (2, "Обновления"), (3, "Мои файлы и проекты"), (4, "Система CachyOS"), (5, "GitHub")];
+                    let tabs = [(0, "Программы"), (1, "Мои файлы и проекты")];
                     for (page, title) in tabs {
-                        let count = if page == 2 { self.states.values().filter(|state| state.update).count() } else { 0 };
-                        let label = if page == 2 { format!("{title}  {count}") } else { title.to_string() };
-                        let button = ui.add(egui::Button::new(egui::RichText::new(label).size(12.5).color(if self.page == page { egui::Color32::WHITE } else { egui::Color32::from_rgb(164, 170, 184) })).fill(if self.page == page { egui::Color32::from_rgb(35, 42, 58) } else { egui::Color32::TRANSPARENT }).corner_radius(5.0));
+                        let button = ui.add(egui::Button::new(egui::RichText::new(title).size(12.5).color(if self.page == page { egui::Color32::WHITE } else { egui::Color32::from_rgb(164, 170, 184) })).fill(if self.page == page { egui::Color32::from_rgb(35, 42, 58) } else { egui::Color32::TRANSPARENT }).corner_radius(5.0));
                         if button.clicked() { self.page = page; }
                     }
                 });
@@ -1408,21 +1424,16 @@ impl eframe::App for Nexora {
                     ui.add(search);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки").clicked() { self.page = 6; }
+                    if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки и дополнительные инструменты").clicked() { self.page = 2; }
                     let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update && !state.busy)).cloned().collect::<Vec<_>>();
                     let updates = pending_updates.len();
-                    if ui.add_enabled(!pending_updates.is_empty(), egui::Button::new(format!("{} Обновить всё", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
+                    if ui.add_enabled(!pending_updates.is_empty(), egui::Button::new(format!("{} Обновить всё · {updates}", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
                         for app in pending_updates {
                             if self.enqueue_job(Job::Update(app.clone())) {
                                 let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
                             }
                         }
                     }
-                    ui.label(egui::RichText::new(format!("{} {} сек", egui_phosphor::regular::ARROW_CLOCKWISE, self.settings.auto_check_seconds)).small().color(egui::Color32::from_rgb(126, 190, 157)));
-                    ui.button(egui::RichText::new(format!("{} {updates}", egui_phosphor::regular::BELL)).size(14.0)).on_hover_text(format!("Доступно обновлений: {updates}"));
-                    if self.self_update {
-                        if ui.add_enabled(!self.self_update_busy, egui::Button::new(format!("{} Обновить Nexora", egui_phosphor::regular::FIRE)).fill(egui::Color32::from_rgb(77, 53, 38))).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
-                    } else if ui.add_enabled(!self.self_update_busy, egui::Button::new(format!("{} Проверить Nexora", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
                 });
             });
         });
@@ -1437,24 +1448,30 @@ impl eframe::App for Nexora {
                 if !self.notice.is_empty() { ui.label(egui::RichText::new(&self.notice).small().color(egui::Color32::from_rgb(114, 187, 224))); ui.add_space(5.0); }
                 let installed: Vec<AppEntry> = self.settings.apps.iter().filter(|app| self.filtered(app) && self.states.get(&app.name).is_some_and(|state| state.installed)).cloned().collect();
                 let available: Vec<AppEntry> = self.settings.apps.iter().filter(|app| self.filtered(app) && !self.states.get(&app.name).is_some_and(|state| state.installed)).cloned().collect();
-                let updates: Vec<AppEntry> = self.settings.apps.iter().filter(|app| self.filtered(app) && self.states.get(&app.name).is_some_and(|state| state.update)).cloned().collect();
                 match self.page {
                     0 => {
-                        Self::section_title(ui, "УСТАНОВЛЕННЫЕ ПРОГРАММЫ", installed.len());
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("ПРОГРАММЫ").strong().size(13.0).color(egui::Color32::from_rgb(157, 166, 183)));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button(format!("{} Добавить", egui_phosphor::regular::PLUS)).clicked() { self.add_dialog_open = true; }
+                            });
+                        });
+                        ui.add_space(9.0);
+                        Self::section_title(ui, "УСТАНОВЛЕННЫЕ", installed.len());
                         self.app_grid(ui, installed);
                         ui.add_space(14.0);
                         Self::section_title(ui, "ДОСТУПНЫЕ ДЛЯ УСТАНОВКИ", available.len());
                         self.app_grid(ui, available);
                     }
-                    1 => { Self::section_title(ui, "УСТАНОВЛЕННЫЕ ПРОГРАММЫ", installed.len()); self.app_grid(ui, installed); }
-                    2 => { Self::section_title(ui, "ОБНОВЛЕНИЯ GITHUB", updates.len()); if updates.is_empty() { ui.label(egui::RichText::new("Новых версий пока нет.").color(egui::Color32::GRAY)); } self.app_grid(ui, updates); }
-                    3 => self.workspace_page(ui),
-                    4 => self.system_page(ui),
-                    5 => self.add_page(ui),
+                    1 => self.workspace_page(ui),
+                    2 => self.settings_page(ui),
+                    3 => self.system_page(ui),
+                    4 => self.architecture_page(ui),
                     _ => self.settings_page(ui),
                 }
             });
         });
+        if self.add_dialog_open { self.add_dialog(ctx); }
         if let Some(name) = self.show_logs.clone() {
             let mut open = true;
             egui::Window::new(format!("Журнал сборки — {name}")).open(&mut open).default_size([760.0, 470.0]).show(ctx, |ui| {
