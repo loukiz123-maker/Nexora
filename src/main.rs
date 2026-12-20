@@ -237,17 +237,23 @@ struct AppPaths {
 impl AppPaths {
     fn new() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let root = home.join("Nexora");
+        let root = dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share")).join("nexora");
         Self {
             apps: root.join("Apps"), bin: root.join("Bin"), projects: root.join("Projects"), media: root.join("Media"),
             config: root.join("Config"), logs: root.join("Logs"), root,
         }
     }
     fn ensure(&self) {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let legacy_root = home.join("Nexora");
+        if legacy_root != self.root {
+            for name in ["Apps", "Bin", "Projects", "Media", "Config", "Logs"] {
+                self.migrate_directory(&legacy_root.join(name), &self.root.join(name));
+            }
+        }
         for dir in [&self.apps, &self.bin, &self.projects, &self.media, &self.config, &self.logs] { let _ = fs::create_dir_all(dir); }
         let _ = fs::create_dir_all(self.media.join("Recordings"));
         let _ = fs::create_dir_all(self.media.join("Audio"));
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let studio_target = self.apps.join("NexoraStudio");
         self.migrate_directory(&home.join("KadrixStudio"), &studio_target);
         self.migrate_directory(&home.join("NexoraStudio"), &studio_target);
@@ -1600,7 +1606,7 @@ where F: FnMut(usize, &Path) -> Result<(), String> {
     }
     if unique_targets.is_empty() { return Ok(Vec::new()); }
 
-    let mut prepared = Vec::new();
+    let mut prepared: Vec<StagedExecutable> = Vec::new();
     for target in unique_targets {
         let staged = match unique_sibling_path(&target, "stage") {
             Ok(path) => path,
