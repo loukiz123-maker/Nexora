@@ -175,7 +175,22 @@ enum Event {
 }
 
 fn safe_folder(name: &str) -> String {
-    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect::<String>().trim_matches('-').to_string()
+    let mut slug = String::with_capacity(name.len());
+    let mut last_was_separator = false;
+    for character in name.chars() {
+        if character.is_alphanumeric() || character == '-' || character == '_' {
+            slug.push(character);
+            last_was_separator = false;
+        } else if !last_was_separator {
+            slug.push('-');
+            last_was_separator = true;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if !slug.is_empty() { return slug; }
+    if name.is_empty() { return "app-unnamed".into(); }
+    let encoded = name.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    format!("app-{encoded}")
 }
 fn apps_config(paths: &AppPaths) -> PathBuf { paths.config.join("apps.json") }
 fn preferences_config(paths: &AppPaths) -> PathBuf { paths.config.join("settings.json") }
@@ -261,25 +276,61 @@ fn fetch_all_branches(path: &Path, shutdown: &AtomicBool) -> Result<(), String> 
         }
     }
 }
+fn remote_has_cargo_manifest(path: &Path, remote_ref: &str) -> bool {
+    let tree_path = format!("{remote_ref}:Cargo.toml");
+    Command::new("git").arg("cat-file").arg("-e").arg(tree_path).current_dir(path)
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
+fn tracked_remote_cargo_branch(path: &Path) -> Option<(String, String)> {
+    let branch = run_cmd("git", &["branch", "--show-current"], Some(path)).ok()?;
+    let branch = branch.trim();
+    if branch.is_empty() { return None; }
+    let local_ref = format!("refs/heads/{branch}");
+    let upstream = run_cmd("git", &["for-each-ref", "--format=%(upstream:short)", local_ref.as_str()], Some(path)).ok()?;
+    let remote_ref = upstream.trim();
+    if !remote_ref.starts_with("origin/") || !remote_has_cargo_manifest(path, remote_ref) { return None; }
+    let revision = run_cmd("git", &["rev-parse", remote_ref], Some(path)).ok()?;
+    Some((remote_ref.to_string(), revision.trim().to_string()))
+}
+fn remote_is_fast_forward_ahead(path: &Path, local_revision: &str, remote_ref: &str, remote_revision: &str) -> bool {
+    if local_revision.trim() == remote_revision.trim() { return false; }
+    Command::new("git").args(["merge-base", "--is-ancestor", local_revision.trim(), remote_ref])
+        .current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
+}
 fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
+    if let Some(tracked) = tracked_remote_cargo_branch(path) { return Ok(tracked); }
     let refs = run_cmd("git", &["branch", "-r", "--sort=-committerdate"], Some(path))?;
     for remote_ref in refs.lines().map(str::trim).filter(|name| !name.is_empty() && *name != "origin/HEAD" && !name.contains(" -> ")) {
-        let tree_path = format!("{remote_ref}:Cargo.toml");
-        let has_manifest = Command::new("git").arg("cat-file").arg("-e").arg(&tree_path).current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
-        if has_manifest {
+        if remote_has_cargo_manifest(path, remote_ref) {
             let revision = run_cmd("git", &["rev-parse", remote_ref], Some(path))?;
             return Ok((remote_ref.to_string(), revision.trim().to_string()));
         }
     }
     Err("В удалённых ветках origin не найден Cargo.toml".into())
 }
-fn checkout_latest_cargo_branch(path: &Path, shutdown: &AtomicBool) -> Result<(String, String), String> {
+fn checkout_latest_cargo_branch(path: &Path, shutdown: &AtomicBool, allow_managed_branch: bool) -> Result<(String, String), String> {
     fetch_all_branches(path, shutdown)?;
-    let (remote_ref, revision) = latest_remote_cargo_branch(path)?;
+    let (remote_ref, _) = latest_remote_cargo_branch(path)?;
     let dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], Some(path))?;
-    if !dirty.trim().is_empty() { return Err("Есть локальные изменения; переключение ветки отменено".into()); }
-    run_cmd("git", &["checkout", "-B", "main", remote_ref.as_str()], Some(path))?;
-    Ok((remote_ref, revision))
+    if !dirty.trim().is_empty() { return Err("Есть изменённые отслеживаемые файлы; безопасное обновление отменено".into()); }
+
+    let branch = run_cmd("git", &["branch", "--show-current"], Some(path))?;
+    let branch = branch.trim();
+    if branch.is_empty() { return Err("Обновление отменено: исходный репозиторий находится в состоянии detached HEAD".into()); }
+    let local_ref = format!("refs/heads/{branch}");
+    let upstream = run_cmd("git", &["for-each-ref", "--format=%(upstream:short)", local_ref.as_str()], Some(path))?;
+    if upstream.trim() != remote_ref {
+        if !allow_managed_branch { return Err(format!("Обновление отменено: текущая ветка «{branch}» не отслеживает {remote_ref}; ветки не переключались")); }
+        let managed_ref_exists = Command::new("git").args(["show-ref", "--verify", "--quiet", "refs/heads/nexora-managed"])
+            .current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        if managed_ref_exists { return Err("Обновление отменено: ветка nexora-managed уже существует, исходники не изменены".into()); }
+        run_cmd("git", &["switch", "--create", "nexora-managed", remote_ref.as_str()], Some(path))?;
+        run_cmd("git", &["branch", "--set-upstream-to", remote_ref.as_str(), "nexora-managed"], Some(path))?;
+    } else {
+        run_cmd("git", &["merge", "--ff-only", remote_ref.as_str()], Some(path))?;
+    }
+    let revision = run_cmd("git", &["rev-parse", "HEAD"], Some(path))?;
+    Ok((remote_ref, revision.trim().to_string()))
 }
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
@@ -388,9 +439,9 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, upd
             state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&path)).ok().map(|value| value.trim().to_string()).unwrap_or_default();
             if check_remote {
                 let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
-                let remote = fetch_all_branches(&path, shutdown).and_then(|_| latest_remote_cargo_branch(&path).map(|(_, revision)| revision)).ok();
-                if let (Some(local), Some(remote)) = (local, remote) {
-                    update_cache.insert(app.name.clone(), local.trim() != remote.trim());
+                let remote = fetch_all_branches(&path, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&path));
+                if let (Some(local), Some((remote_ref, remote_revision))) = (local, remote) {
+                    update_cache.insert(app.name.clone(), remote_is_fast_forward_ahead(&path, &local, &remote_ref, &remote_revision));
                 }
             }
         } else if check_remote {
@@ -403,9 +454,10 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, upd
     if check_remote && !shutdown.load(Ordering::Acquire) {
         if let Some(root) = repo_root() {
             let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
-            let remote = fetch_all_branches(&root, shutdown).and_then(|_| latest_remote_cargo_branch(&root).map(|(_, revision)| revision)).ok();
-            if let (Some(local), Some(remote)) = (local, remote) {
-                let _ = events.send(Event::SelfUpdateChecked(local.trim() != remote.trim()));
+            let remote = fetch_all_branches(&root, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&root));
+            if let (Some(local), Some((remote_ref, remote_revision))) = (local, remote) {
+                let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
+                let _ = events.send(Event::SelfUpdateChecked(update));
             }
         }
     }
@@ -644,12 +696,12 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                 Err(error) => Err(error),
             };
             let checkout_result = match clone_result {
-                Ok(()) => match checkout_latest_cargo_branch(&target, shutdown) {
+                Ok(()) => match checkout_latest_cargo_branch(&target, shutdown, !target_existed) {
                     Ok(selected) => Ok(selected),
                     Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO && !shutdown.load(Ordering::Acquire) => {
                         send_log(events, paths, &app.name, format!("В основном репозитории нет подходящей Cargo-ветки, проверяется прежний адрес: {primary_error}"));
                         if !target_existed { let _ = fs::remove_dir_all(&target); }
-                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target, shutdown));
+                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target, shutdown, !target_existed));
                         if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
                         fallback
                     }
@@ -664,15 +716,15 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         }
         Job::Update(app) => {
             let source = paths.app(&app);
-            match checkout_latest_cargo_branch(&source, shutdown) {
+            match checkout_latest_cargo_branch(&source, shutdown, false) {
                 Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events, shutdown); }
-                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось переключиться на последнюю ветку".into())); }
+                Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Обновление отменено или не удалось: подробности в журнале; локальная ветка сохранена".into())); }
             }
         }
         Job::Build(app) => {
             let source = paths.app(&app);
             if !source.join("Cargo.toml").exists() {
-                match checkout_latest_cargo_branch(&source, shutdown) {
+                match checkout_latest_cargo_branch(&source, shutdown, true) {
                     Ok((branch, revision)) => send_log(events, paths, &app.name, format!("Найдена ветка с Cargo.toml: {branch} ({revision})")),
                     Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось найти ветку с Cargo.toml".into())); return; }
                 }
@@ -688,6 +740,14 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
         }
         Job::Remove(app) => {
             let source = paths.app(&app);
+            let protected_roots = [&paths.root, &paths.apps, &paths.bin, &paths.projects, &paths.media, &paths.config, &paths.logs];
+            let collides_with_other_app = settings.apps.iter().any(|other| {
+                (other.name != app.name || other.repo != app.repo) && safe_folder(&other.name) == safe_folder(&app.name)
+            });
+            if protected_roots.iter().any(|root| source.as_path() == root.as_path()) || collides_with_other_app {
+                let _ = events.send(Event::Finished(app.name.clone(), false, "Удаление отменено: папка программы совпадает с защищёнными данными или другой программой".into()));
+                return;
+            }
             // Проектные данные в paths.project(&app) намеренно не затрагиваются.
             let source_result = if source.exists() { fs::remove_dir_all(&source) } else { Ok(()) };
             let shortcut_result = remove_shortcut(&app);
@@ -760,7 +820,7 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
             if let Some(root) = repo_root() {
                 let result = (|| -> Result<(), String> {
                     let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
-                    let (branch, remote) = checkout_latest_cargo_branch(&root, shutdown)?;
+                    let (branch, remote) = checkout_latest_cargo_branch(&root, shutdown, false)?;
                     if local.trim() == remote.trim() { return Err("Nexora уже актуальна".into()); }
                     let _ = events.send(Event::Log("Nexora".into(), format!("Выбрана последняя ветка: {branch}")));
                     let mut command = Command::new("cargo");
@@ -1085,6 +1145,7 @@ impl Nexora {
         let app = AppEntry { name, repo: url, binary };
         if self.settings.apps.iter().any(|item| item.repo == app.repo) { self.notice = "Это приложение уже есть в каталоге".into(); return; }
         if self.settings.apps.iter().any(|item| item.binary == app.binary) { self.notice = "Приложение с таким именем исполняемого файла уже добавлено".into(); return; }
+        if self.settings.apps.iter().any(|item| safe_folder(&item.name) == safe_folder(&app.name)) { self.notice = "Название совпадает по имени папки с другой программой; выберите другое".into(); return; }
         self.settings.apps.push(app.clone()); let _ = fs::create_dir_all(self.paths.project(&app)); save_settings(&self.settings, &self.paths);
         if self.enqueue_job(Job::Install(app)) { self.notice = "Установка приложения запущена".into(); }
         self.page = 0;
@@ -1096,6 +1157,7 @@ impl Nexora {
     }
     fn app_card(&mut self, ui: &mut egui::Ui, app: AppEntry) {
         let state = self.states.get(&app.name).cloned().unwrap_or_default();
+        let source_exists = self.paths.app(&app).join(".git").exists();
         let texture = self.load_icon(ui.ctx(), &app);
         let card_response = egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 23, 31)).stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(43, 49, 63))).corner_radius(10.0).inner_margin(12.0).show(ui, |ui| {
             ui.set_min_height(174.0);
@@ -1113,11 +1175,11 @@ impl Nexora {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(19.0), |ui| {
-                        if ui.button(format!("{}  Запустить", egui_phosphor::regular::PLAY)).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
-                        if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
+                        if ui.add_enabled(state.installed && !state.busy, egui::Button::new(format!("{}  Запустить", egui_phosphor::regular::PLAY))).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
+                        if ui.add_enabled(source_exists && !state.busy, egui::Button::new(format!("{}  Пересобрать с нуля", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() { if self.enqueue_job(Job::CleanBuild(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Очистка и компиляция Rust (Release)…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку исходников", egui_phosphor::regular::FOLDER_OPEN)).clicked() { let _ = self.enqueue_job(Job::OpenApp(app.clone())); ui.close_menu(); }
                         if ui.button(format!("{}  Открыть папку проектов", egui_phosphor::regular::FOLDER_SIMPLE)).clicked() { let _ = self.enqueue_job(Job::OpenProject(app.clone())); ui.close_menu(); }
-                        if ui.button(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP)).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык приложения…".into(); } ui.close_menu(); }
+                        if ui.add_enabled(state.installed, egui::Button::new(format!("{}  Создать ярлык на рабочем столе и в меню", egui_phosphor::regular::DESKTOP))).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык приложения…".into(); } ui.close_menu(); }
                         if ui.button(format!("{}  Показать лог сборки", egui_phosphor::regular::SCROLL)).clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
                         if ui.add_enabled(!state.busy, egui::Button::new(format!("{}  Удалить программу", egui_phosphor::regular::TRASH))).clicked() { if self.enqueue_job(Job::Remove(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление программы…".into(); } ui.close_menu(); }
                     });
@@ -1140,7 +1202,6 @@ impl Nexora {
                 });
             }
             ui.add_space(9.0);
-            let source_exists = self.paths.app(&app).join(".git").exists();
             let (label, color, job) = if state.busy {
                 ("Выполняется…", egui::Color32::from_rgb(47, 57, 76), None)
             } else if state.update {
@@ -1427,7 +1488,9 @@ impl eframe::App for Nexora {
                     if ui.button(egui::RichText::new(egui_phosphor::regular::GEAR).size(18.0)).on_hover_text("Настройки и дополнительные инструменты").clicked() { self.page = 2; }
                     let pending_updates = self.settings.apps.iter().filter(|app| self.states.get(&app.name).is_some_and(|state| state.update && !state.busy)).cloned().collect::<Vec<_>>();
                     let updates = pending_updates.len();
-                    if ui.add_enabled(!pending_updates.is_empty(), egui::Button::new(format!("{} Обновить всё · {updates}", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
+                    if updates == 0 {
+                        ui.label(egui::RichText::new("Нет обновлений").small().color(egui::Color32::from_rgb(126, 190, 157)));
+                    } else if ui.add(egui::Button::new(format!("{} Обновить всё · {updates}", egui_phosphor::regular::LIGHTNING)).fill(egui::Color32::from_rgb(49, 57, 77))).clicked() {
                         for app in pending_updates {
                             if self.enqueue_job(Job::Update(app.clone())) {
                                 let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Обновление и сборка…".into();
@@ -1506,4 +1569,29 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, paths, shutdown)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_folder;
+
+    #[test]
+    fn folder_names_support_russian_text() {
+        assert_eq!(safe_folder("Мой проект Nexora"), "Мой-проект-Nexora");
+    }
+
+    #[test]
+    fn punctuation_only_names_never_map_to_a_parent_directory() {
+        let first = safe_folder("🔥");
+        let second = safe_folder("🎬");
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn ascii_folder_names_remain_unchanged() {
+        assert_eq!(safe_folder("NexoraStudio"), "NexoraStudio");
+        assert_eq!(safe_folder("Nexora-Studio_2"), "Nexora-Studio_2");
+    }
 }
