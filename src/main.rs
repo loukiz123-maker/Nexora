@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+const NEXORA_REPO: &str = "https://github.com/loukiz123-maker/Nexora.git";
 const STUDIO_REPO: &str = "https://github.com/loukiz123-maker/NexoraStudio.git";
 const STUDIO_FALLBACK_REPO: &str = "https://github.com/loukiz123-maker/KadrixStudio.git";
 const RUSTSTUDIO_REPO: &str = "https://github.com/loukiz123-maker/RUSTSTUDIO-IDE.git";
@@ -605,18 +606,26 @@ fn checkout_latest_cargo_branch(path: &Path, cancel: &CancelSignal<'_>, allow_ma
 
     let branch = run_cmd("git", &["branch", "--show-current"], Some(path))?;
     let branch = branch.trim();
-    if branch.is_empty() { return Err("Обновление отменено: исходный репозиторий находится в состоянии detached HEAD".into()); }
-    let local_ref = format!("refs/heads/{branch}");
-    let upstream = run_cmd("git", &["for-each-ref", "--format=%(upstream:short)", local_ref.as_str()], Some(path))?;
-    if upstream.trim() != remote_ref {
-        if !allow_managed_branch { return Err(format!("Обновление отменено: текущая ветка «{branch}» не отслеживает {remote_ref}; ветки не переключались")); }
+    if branch.is_empty() {
+        if !allow_managed_branch { return Err("Исходники находятся в detached HEAD; безопасное обновление отменено".into()); }
         let managed_ref_exists = Command::new("git").args(["show-ref", "--verify", "--quiet", "refs/heads/nexora-managed"])
             .current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
-        if managed_ref_exists { return Err("Обновление отменено: ветка nexora-managed уже существует, исходники не изменены".into()); }
+        if managed_ref_exists { return Err("Ветка nexora-managed уже существует; автоматическое переключение не выполнено".into()); }
         run_cmd("git", &["switch", "--create", "nexora-managed", remote_ref.as_str()], Some(path))?;
         run_cmd("git", &["branch", "--set-upstream-to", remote_ref.as_str(), "nexora-managed"], Some(path))?;
     } else {
-        run_cmd("git", &["merge", "--ff-only", remote_ref.as_str()], Some(path))?;
+        let local_ref = format!("refs/heads/{branch}");
+        let upstream = run_cmd("git", &["for-each-ref", "--format=%(upstream:short)", local_ref.as_str()], Some(path))?;
+        if upstream.trim() != remote_ref {
+            if !allow_managed_branch { return Err(format!("Обновление отменено: текущая ветка «{branch}» не отслеживает {remote_ref}; ветки не переключались")); }
+            let managed_ref_exists = Command::new("git").args(["show-ref", "--verify", "--quiet", "refs/heads/nexora-managed"])
+                .current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+            if managed_ref_exists { return Err("Обновление отменено: ветка nexora-managed уже существует, исходники не изменены".into()); }
+            run_cmd("git", &["switch", "--create", "nexora-managed", remote_ref.as_str()], Some(path))?;
+            run_cmd("git", &["branch", "--set-upstream-to", remote_ref.as_str(), "nexora-managed"], Some(path))?;
+        } else {
+            run_cmd("git", &["merge", "--ff-only", remote_ref.as_str()], Some(path))?;
+        }
     }
     let revision = run_cmd("git", &["rev-parse", "HEAD"], Some(path))?;
     Ok((remote_ref, revision.trim().to_string()))
@@ -712,17 +721,39 @@ fn repo_root() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = exe.ancestors().map(Path::to_path_buf).collect();
     if let Ok(cwd) = std::env::current_dir() { candidates.extend(cwd.ancestors().map(Path::to_path_buf)); }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    candidates.into_iter().find(|p| p.join(".git").exists())
+    candidates.into_iter().find(|path| path.join(".git").exists() && path.join("Cargo.toml").is_file())
+}
+fn update_repo_root() -> Result<PathBuf, String> {
+    if let Some(root) = repo_root() { return Ok(root); }
+    let root = dirs::data_local_dir().ok_or_else(|| "Не удалось определить папку данных пользователя".to_string())?
+        .join("nexora/source");
+    if root.exists() {
+        if !root.join(".git").exists() || !root.join("Cargo.toml").is_file() {
+            return Err(format!("В папке обновлений {} нет корректного Git-репозитория Nexora; ничего не изменено", root.display()));
+        }
+        return Ok(root);
+    }
+    if let Some(parent) = root.parent() { fs::create_dir_all(parent).map_err(|error| format!("Не удалось создать папку обновлений {}: {error}", parent.display()))?; }
+    run_cmd("git", &["clone", "--depth", "1", "--branch", "main", "--single-branch", NEXORA_REPO, root.to_string_lossy().as_ref()], None)
+        .map_err(|error| format!("Не удалось загрузить исходный код Nexora в {}: {}", root.display(), explain_git_fetch_error(&error, 1)))?;
+    if !root.join(".git").exists() || !root.join("Cargo.toml").is_file() {
+        return Err("Загруженная копия Nexora не прошла проверку; сборка отменена".into());
+    }
+    Ok(root)
+}
+fn update_install_target(current_executable: &Path, source_root: &Path, user_install: &Path) -> Result<PathBuf, String> {
+    if user_install.is_file() { return Ok(user_install.to_path_buf()); }
+    if current_executable.starts_with(source_root) { return Ok(current_executable.to_path_buf()); }
+    Err("Не найден установленный файл ~/.local/bin/nexora, а запущенная копия находится вне исходников. Для AppImage обновление через Git пока не поддерживается; сначала установите Nexora через install-app.sh".into())
 }
 fn check_nexora_update(shutdown: &AtomicBool) -> Result<(String, bool), String> {
     static CHECK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = CHECK_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let root = repo_root().ok_or_else(|| "Не удалось найти исходный Git-репозиторий Nexora".to_string())?;
+    let root = update_repo_root()?;
     let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
     let cancel = CancelSignal { shutdown, operation: None };
     fetch_all_branches(&root, &cancel)?;
-    let (remote_ref, remote_revision) = tracked_remote_cargo_branch(&root, None)
-        .ok_or_else(|| "Текущая ветка Nexora не отслеживает подходящую ветку GitHub".to_string())?;
+    let (remote_ref, remote_revision) = latest_remote_cargo_branch(&root, None)?;
     let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
     Ok((remote_ref, update))
 }
@@ -1972,35 +2003,34 @@ build_app(&app, paths, settings.native_cpu, events, &cancel);
             let _ = events.send(Event::Notice(message));
         },
         Job::SelfUpdate => {
-            if let Some(root) = repo_root() {
-                let result = (|| -> Result<(), String> {
-                    let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
-                    let (branch, remote) = checkout_latest_cargo_branch(&root, &cancel, false, None)?;
-                    if local.trim() == remote.trim() { return Err("Nexora уже актуальна".into()); }
-                    let _ = events.send(Event::Log("Nexora".into(), format!("Выбрана последняя ветка: {branch}")));
-                    let mut command = Command::new("cargo");
-                    command.args(["build", "--release"]).current_dir(&root);
-                    stream_command(command, "Nexora", paths, events, "Сборка Nexora…", &cancel)?;
-                    if cancel.is_cancelled() { return Err(cancel.reason().into()); }
-                    let built_executable = root.join("target/release/nexora");
-                    if !is_executable_file(&built_executable) { return Err("После сборки не найден исполняемый файл Nexora".into()); }
-                    let current_executable = std::env::current_exe().map_err(|error| format!("Не удалось определить запущенный файл: {error}"))?;
-                    if let Some(home) = dirs::home_dir() {
-                        let installed_executable = home.join(".local/bin/nexora");
-                        if installed_executable.exists() { replace_executable(&built_executable, &installed_executable)?; }
-                    }
-                    replace_executable(&built_executable, &current_executable)?;
-                    Command::new(&current_executable).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-                    std::process::exit(0);
-                })();
-                if let Err(error) = result {
-                    send_log(events, paths, "Nexora", format!("Обновление не выполнено: {error}"));
-                    let notice = if error == "Nexora уже актуальна" { error } else { format!("Не удалось обновить Nexora: {error}") };
-                    let _ = events.send(Event::Notice(notice));
-                    let _ = events.send(Event::SelfUpdateCompleted(false));
+            let result = (|| -> Result<(), String> {
+                if !command_available("cargo") {
+                    return Err("Для обновления из исходников нужна команда Cargo. Установите Rust/Cargo, затем повторите попытку; исходники пока не менялись".into());
                 }
-            } else {
-                let _ = events.send(Event::Notice("Не удалось найти исходный Git-репозиторий Nexora для обновления".into()));
+                let root = update_repo_root()?;
+                let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
+                let _ = events.send(Event::Notice("Загружаю обновления из GitHub и проверяю, что локальные изменения не будут потеряны…".into()));
+                let (branch, remote) = checkout_latest_cargo_branch(&root, &cancel, true, None)?;
+                let _ = events.send(Event::Log("Nexora".into(), format!("Синхронизирована ветка {branch}: {} → {}", local.trim(), remote)));
+                let mut command = Command::new("cargo");
+                command.args(["build", "--release"]).current_dir(&root);
+                stream_command(command, "Nexora", paths, events, "Сборка обновления Nexora…", &cancel)?;
+                if cancel.is_cancelled() { return Err(cancel.reason().into()); }
+                let built_executable = root.join("target/release/nexora");
+                if !is_executable_file(&built_executable) { return Err("Сборка завершилась без исполняемого файла target/release/nexora".into()); }
+                let current_executable = std::env::current_exe().map_err(|error| format!("Не удалось определить запущенный файл: {error}"))?;
+                let user_install = dirs::home_dir().map(|home| home.join(".local/bin/nexora"))
+                    .ok_or_else(|| "Не удалось определить домашнюю папку пользователя".to_string())?;
+                let launch_path = update_install_target(&current_executable, &root, &user_install)?;
+                replace_executable(&built_executable, &launch_path)?;
+                let _ = events.send(Event::Notice("Обновление собрано и установлено. Перезапускаю Nexora…".into()));
+                Command::new(&launch_path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                    .map_err(|error| format!("Обновлённый файл установлен, но Nexora не удалось перезапустить: {error}"))?;
+                std::process::exit(0);
+            })();
+            if let Err(error) = result {
+                send_log(events, paths, "Nexora", format!("Обновление не выполнено: {error}"));
+                let _ = events.send(Event::Notice(format!("Не удалось обновить Nexora: {error}. Подробности — в журнале Nexora.")));
                 let _ = events.send(Event::SelfUpdateCompleted(false));
             }
         }
@@ -2357,7 +2387,7 @@ impl Nexora {
                 Ok((branch, update)) => {
                     let _ = events.send(Event::SelfUpdateChecked(update));
                     let message = if update {
-                        format!("Для Nexora доступно обновление из {branch}. Чтобы собрать и установить его, нажмите «Обновить Nexora».")
+                        format!("Для Nexora доступно обновление из {branch}. Нажмите «Обновить и перезапустить Nexora», чтобы скачать, собрать и установить его автоматически.")
                     } else {
                         format!("Nexora актуальна ({branch}).")
                     };
@@ -2740,18 +2770,19 @@ impl Nexora {
                 if ui.button("Проверить систему").clicked() { self.page = 3; }
                 if ui.button("Папки Nexora").clicked() { self.page = 4; }
                 if ui.button("Добавить программу из GitHub").clicked() { self.page = 0; self.add_dialog_open = true; }
-                let check_label = if self.self_update_busy { "Проверка Nexora…" } else { "Проверить обновление Nexora" };
+                let check_label = if self.self_update_busy { "Идёт обновление…" } else { "Проверить наличие обновления" };
                 if ui.add_enabled(!self.self_update_busy, egui::Button::new(check_label)).clicked() {
                     self.start_self_update_check();
                 }
-                if self.self_update {
-                    let update_label = if self.self_update_busy { "Подождите…" } else { "Обновить Nexora" };
-                    if ui.add_enabled(!self.self_update_busy, egui::Button::new(update_label)).clicked() {
-                        if self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
+                let update_label = if self.self_update_busy { "Обновляю и перезапускаю Nexora…" } else { "Обновить и перезапустить Nexora" };
+                if ui.add_enabled(!self.self_update_busy, egui::Button::new(update_label).fill(egui::Color32::from_rgb(49, 77, 128))).clicked() {
+                    if self.enqueue_job(Job::SelfUpdate) {
+                        self.self_update_busy = true;
+                        self.notice = "Получаю обновления GitHub, собираю программу и перезапущу её после установки…".into();
                     }
                 }
             });
-            ui.label(egui::RichText::new("Проверка Nexora только запрашивает версию GitHub; сборка и установка запускаются отдельно кнопкой обновления.").small().color(egui::Color32::GRAY));
+            ui.label(egui::RichText::new("Одно нажатие: безопасно синхронизирует Git-ветку, собирает релиз и заменяет установленный файл. Cargo требуется; локальные отслеживаемые изменения не перезаписываются.").small().color(egui::Color32::GRAY));
         });
     }
 }
@@ -3071,8 +3102,27 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bundled_icon_bytes, description, explain_git_fetch_error, flatpak_download, flatpak_ref, is_archived_catalog_app, official_license, official_source_url, install_executables_atomically, install_executables_atomically_with, is_executable_file, operation_install_succeeded, system_package, redact_git_credentials, pinned_branch, replace_executable, safe_folder, AppEntry, OperationRegistry, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
+    use super::{bundled_icon_bytes, description, explain_git_fetch_error, flatpak_download, flatpak_ref, is_archived_catalog_app, official_license, official_source_url, install_executables_atomically, install_executables_atomically_with, is_executable_file, operation_install_succeeded, system_package, redact_git_credentials, pinned_branch, replace_executable, safe_folder, update_install_target, AppEntry, OperationRegistry, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
     use std::{fs, path::Path, time::{SystemTime, UNIX_EPOCH}};
+
+    #[test]
+    fn self_update_targets_user_install_and_refuses_unmanaged_appimage_path() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("nexora-update-target-{}-{nonce}", std::process::id()));
+        let source = root.join("source");
+        let user_bin = root.join("home/.local/bin/nexora");
+        let appimage = root.join("downloads/Nexora.AppImage");
+        fs::create_dir_all(source.join("target/release")).unwrap();
+        fs::create_dir_all(user_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(appimage.parent().unwrap()).unwrap();
+        fs::write(&user_bin, b"installed").unwrap();
+        assert_eq!(update_install_target(&appimage, &source, &user_bin).unwrap(), user_bin);
+        fs::remove_file(&user_bin).unwrap();
+        let source_binary = source.join("target/release/nexora");
+        assert_eq!(update_install_target(&source_binary, &source, &user_bin).unwrap(), source_binary);
+        assert!(update_install_target(&appimage, &source, &user_bin).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn requested_catalog_apps_have_official_sources_and_license_metadata() {
