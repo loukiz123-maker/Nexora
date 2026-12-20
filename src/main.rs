@@ -29,6 +29,7 @@ fn bundled_icon_bytes(app: &AppEntry) -> Option<&'static [u8]> {
         "NexoraShot" => Some(&include_bytes!("../assets/icons/nexora-shot.png")[..]),
         "NexoraGrab" => Some(&include_bytes!("../assets/icons/nexora-grab.png")[..]),
         "NexoraConvert" => Some(&include_bytes!("../assets/icons/nexora-convert.png")[..]),
+        "EasyEffects" => Some(&include_bytes!("../assets/icons/easyeffects.png")[..]),
         "RUSTSTUDIO-IDE" => Some(RUSTSTUDIO_ICON),
         _ => None,
     }
