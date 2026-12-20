@@ -14,12 +14,21 @@ use std::{
 
 const STUDIO_REPO: &str = "https://github.com/loukiz123-maker/NexoraStudio.git";
 const STUDIO_FALLBACK_REPO: &str = "https://github.com/loukiz123-maker/KadrixStudio.git";
+const RUSTSTUDIO_REPO: &str = "https://github.com/loukiz123-maker/RUSTSTUDIO-IDE.git";
+const RUSTSTUDIO_BRANCH: &str = "arena/c73f8233-ruststudio-ide";
+const RUSTSTUDIO_BINARY: &str = "ruststudio";
+const RUSTSTUDIO_ICON: &[u8] = include_bytes!("../assets/ruststudio-icon.png");
 
 #[derive(Clone, Serialize, Deserialize)]
 struct AppEntry {
     name: String,
     repo: String,
     binary: String,
+}
+fn pinned_branch(app: &AppEntry) -> Option<&'static str> {
+    let repo = app.repo.trim_end_matches('/').trim_end_matches(".git");
+    let verified_repo = RUSTSTUDIO_REPO.trim_end_matches(".git");
+    (app.name == "RUSTSTUDIO-IDE" && repo == verified_repo).then_some(RUSTSTUDIO_BRANCH)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,6 +52,7 @@ impl Default for Settings {
                 AppEntry { name: "NexoraShot".into(), repo: "https://github.com/loukiz123-maker/NexoraShot.git".into(), binary: "nexora-shot".into() },
                 AppEntry { name: "NexoraGrab".into(), repo: "https://github.com/loukiz123-maker/NexoraGrab.git".into(), binary: "nexora-grab".into() },
                 AppEntry { name: "NexoraConvert".into(), repo: "https://github.com/loukiz123-maker/NexoraConvert.git".into(), binary: "nexora-convert".into() },
+                AppEntry { name: "RUSTSTUDIO-IDE".into(), repo: RUSTSTUDIO_REPO.into(), binary: RUSTSTUDIO_BINARY.into() },
             ],
         }
     }
@@ -124,6 +134,7 @@ impl AppPaths {
     }
     fn project(&self, entry: &AppEntry) -> PathBuf { self.projects.join(safe_folder(&entry.name)) }
     fn binary(&self, entry: &AppEntry) -> PathBuf { self.bin.join(&entry.binary) }
+    fn install_marker(&self, entry: &AppEntry) -> PathBuf { self.config.join(format!("{}.installed", safe_folder(&entry.name))) }
     fn launch_binary(&self, entry: &AppEntry) -> PathBuf {
         let preferred = self.binary(entry);
         if is_executable_file(&preferred) { return preferred; }
@@ -167,6 +178,7 @@ enum Event {
     Progress(String, f32, String),
     Finished(String, bool, String),
     SelfUpdateChecked(bool),
+    SelfUpdateCheckCompleted,
     SelfUpdateCompleted(bool),
     WorkspaceScanned(Vec<WorkspaceItem>),
     SystemChecked(SystemInfo),
@@ -212,6 +224,11 @@ fn load_settings(paths: &AppPaths) -> Settings {
         else if let Ok(old) = serde_json::from_str::<LegacySettings>(&data) { if let Some(apps) = old.apps { settings.apps = apps; } }
     }
     for app in &mut settings.apps {
+        if app.repo.trim_end_matches('/').trim_end_matches(".git") == RUSTSTUDIO_REPO.trim_end_matches(".git") {
+            app.name = "RUSTSTUDIO-IDE".into();
+            app.repo = RUSTSTUDIO_REPO.into();
+            app.binary = RUSTSTUDIO_BINARY.into();
+        }
         if (app.name == "KadrixStudio-Pro" || app.name == "KadrixStudio" || app.name == "NexoraStudio") && app.repo.contains("KadrixStudio") {
             app.name = "NexoraStudio".into();
             app.repo = STUDIO_REPO.into();
@@ -281,7 +298,13 @@ fn remote_has_cargo_manifest(path: &Path, remote_ref: &str) -> bool {
     Command::new("git").arg("cat-file").arg("-e").arg(tree_path).current_dir(path)
         .stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
-fn tracked_remote_cargo_branch(path: &Path) -> Option<(String, String)> {
+fn tracked_remote_cargo_branch(path: &Path, pinned: Option<&str>) -> Option<(String, String)> {
+    if let Some(branch) = pinned {
+        let remote_ref = format!("origin/{branch}");
+        if !remote_has_cargo_manifest(path, &remote_ref) { return None; }
+        let revision = run_cmd("git", &["rev-parse", remote_ref.as_str()], Some(path)).ok()?;
+        return Some((remote_ref, revision.trim().to_string()));
+    }
     let branch = run_cmd("git", &["branch", "--show-current"], Some(path)).ok()?;
     let branch = branch.trim();
     if branch.is_empty() { return None; }
@@ -297,8 +320,14 @@ fn remote_is_fast_forward_ahead(path: &Path, local_revision: &str, remote_ref: &
     Command::new("git").args(["merge-base", "--is-ancestor", local_revision.trim(), remote_ref])
         .current_dir(path).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
-fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
-    if let Some(tracked) = tracked_remote_cargo_branch(path) { return Ok(tracked); }
+fn latest_remote_cargo_branch(path: &Path, pinned: Option<&str>) -> Result<(String, String), String> {
+    if let Some(branch) = pinned {
+        let remote_ref = format!("origin/{branch}");
+        if !remote_has_cargo_manifest(path, &remote_ref) { return Err(format!("В проверенной ветке {branch} не найден Cargo.toml")); }
+        let revision = run_cmd("git", &["rev-parse", remote_ref.as_str()], Some(path))?;
+        return Ok((remote_ref, revision.trim().to_string()));
+    }
+    if let Some(tracked) = tracked_remote_cargo_branch(path, None) { return Ok(tracked); }
     let refs = run_cmd("git", &["branch", "-r", "--sort=-committerdate"], Some(path))?;
     for remote_ref in refs.lines().map(str::trim).filter(|name| !name.is_empty() && *name != "origin/HEAD" && !name.contains(" -> ")) {
         if remote_has_cargo_manifest(path, remote_ref) {
@@ -308,9 +337,9 @@ fn latest_remote_cargo_branch(path: &Path) -> Result<(String, String), String> {
     }
     Err("В удалённых ветках origin не найден Cargo.toml".into())
 }
-fn checkout_latest_cargo_branch(path: &Path, shutdown: &AtomicBool, allow_managed_branch: bool) -> Result<(String, String), String> {
+fn checkout_latest_cargo_branch(path: &Path, shutdown: &AtomicBool, allow_managed_branch: bool, pinned: Option<&str>) -> Result<(String, String), String> {
     fetch_all_branches(path, shutdown)?;
-    let (remote_ref, _) = latest_remote_cargo_branch(path)?;
+    let (remote_ref, _) = latest_remote_cargo_branch(path, pinned)?;
     let dirty = run_cmd("git", &["status", "--porcelain", "--untracked-files=no"], Some(path))?;
     if !dirty.trim().is_empty() { return Err("Есть изменённые отслеживаемые файлы; безопасное обновление отменено".into()); }
 
@@ -425,6 +454,17 @@ fn repo_root() -> Option<PathBuf> {
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     candidates.into_iter().find(|p| p.join(".git").exists())
 }
+fn check_nexora_update(shutdown: &AtomicBool) -> Result<(String, bool), String> {
+    static CHECK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CHECK_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = repo_root().ok_or_else(|| "Не удалось найти исходный Git-репозиторий Nexora".to_string())?;
+    let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
+    fetch_all_branches(&root, shutdown)?;
+    let (remote_ref, remote_revision) = tracked_remote_cargo_branch(&root, None)
+        .ok_or_else(|| "Текущая ветка Nexora не отслеживает подходящую ветку GitHub".to_string())?;
+    let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
+    Ok((remote_ref, update))
+}
 fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, update_cache: &mut HashMap<String, bool>, check_remote: bool, shutdown: &AtomicBool) {
     let active_names: HashSet<String> = settings.apps.iter().map(|app| app.name.clone()).collect();
     update_cache.retain(|name, _| active_names.contains(name));
@@ -433,13 +473,14 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, upd
         if shutdown.load(Ordering::Acquire) { break; }
         let path = paths.app(app);
         let binary = paths.launch_binary(app);
-        let installed = is_executable_file(&binary);
+        let installed = is_executable_file(&binary)
+            && (pinned_branch(app).is_none() || paths.install_marker(app).is_file());
         let mut state = AppState { installed, disk_size: fs::metadata(&binary).map(|metadata| metadata.len()).unwrap_or(0), ..Default::default() };
         if path.join(".git").exists() {
             state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&path)).ok().map(|value| value.trim().to_string()).unwrap_or_default();
             if check_remote {
                 let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&path)).ok();
-                let remote = fetch_all_branches(&path, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&path));
+                let remote = fetch_all_branches(&path, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&path, pinned_branch(app)));
                 if let (Some(local), Some((remote_ref, remote_revision))) = (local, remote) {
                     update_cache.insert(app.name.clone(), remote_is_fast_forward_ahead(&path, &local, &remote_ref, &remote_revision));
                 }
@@ -452,13 +493,8 @@ fn check_apps(settings: &Settings, paths: &AppPaths, events: &Sender<Event>, upd
     }
     let _ = events.send(Event::Scanned(states));
     if check_remote && !shutdown.load(Ordering::Acquire) {
-        if let Some(root) = repo_root() {
-            let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root)).ok();
-            let remote = fetch_all_branches(&root, shutdown).ok().and_then(|_| tracked_remote_cargo_branch(&root));
-            if let (Some(local), Some((remote_ref, remote_revision))) = (local, remote) {
-                let update = remote_is_fast_forward_ahead(&root, &local, &remote_ref, &remote_revision);
-                let _ = events.send(Event::SelfUpdateChecked(update));
-            }
+        if let Ok((_, update)) = check_nexora_update(shutdown) {
+            let _ = events.send(Event::SelfUpdateChecked(update));
         }
     }
 }
@@ -513,17 +549,25 @@ fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
     let icon = icon_dir.join(format!("{stem}.png"));
     let app_icon = paths.app(app).join("assets/icon.png");
     let fallback_icon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
-    let source_icon = if image::open(&app_icon).is_ok() { app_icon } else { fallback_icon };
-    if image::open(&source_icon).is_err() { return Err("Не найден корректный PNG-значок приложения или Nexora".into()); }
-    fs::copy(&source_icon, &icon).map_err(|error| format!("Не удалось установить значок приложения: {error}"))?;
+    if pinned_branch(app).is_some() {
+        image::load_from_memory(RUSTSTUDIO_ICON).map_err(|error| format!("Встроенный значок RustStudio повреждён: {error}"))?;
+        fs::write(&icon, RUSTSTUDIO_ICON).map_err(|error| format!("Не удалось установить значок RustStudio: {error}"))?;
+    } else {
+        let source_icon = if image::open(&app_icon).is_ok() { app_icon } else { fallback_icon };
+        if image::open(&source_icon).is_err() { return Err("Не найден корректный PNG-значок приложения или Nexora".into()); }
+        fs::copy(&source_icon, &icon).map_err(|error| format!("Не удалось установить значок приложения: {error}"))?;
+    }
 
     let executable = paths.launch_binary(app);
     if !is_executable_file(&executable) { return Err(format!("Исполняемый файл не найден или не запускается: {}", executable.display())); }
+    let project = paths.project(app);
+    fs::create_dir_all(&project).map_err(|error| format!("Не удалось создать папку проектов: {error}"))?;
+    let comment = if pinned_branch(app).is_some() { "IDE для Python и других текстовых файлов" } else { "Приложение из каталога Nexora" };
     let filename = format!("{stem}.desktop");
     let desktop_path = applications.join(&filename);
     let desktop = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment=Приложение из каталога Nexora\nExec=\"{}\"\nPath={}\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n",
-        desktop_value(&app.name), desktop_exec(&executable), desktop_value(&paths.project(app).display().to_string()), desktop_value(&icon.display().to_string())
+        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec=\"{}\"\nPath={}\nIcon={}\nTerminal=false\nCategories=Utility;Development;\n",
+        desktop_value(&app.name), desktop_value(comment), desktop_exec(&executable), desktop_value(&project.display().to_string()), desktop_value(&icon.display().to_string())
     );
     let temporary = applications.join(format!(".{stem}.tmp.desktop"));
     fs::write(&temporary, &desktop).map_err(|error| format!("Не удалось записать ярлык: {error}"))?;
@@ -607,6 +651,24 @@ fn newest_release_executable(release: &Path) -> Option<PathBuf> {
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
     candidates.into_iter().next().map(|(_, path)| path)
 }
+fn verify_ruststudio_source(source: &Path) -> Result<(), String> {
+    let origin = run_cmd("git", &["remote", "get-url", "origin"], Some(source))?;
+    let normalize = |value: &str| value.trim().trim_end_matches(".git").trim_end_matches('/');
+    if normalize(&origin) != normalize(RUSTSTUDIO_REPO) {
+        return Err(format!("Проверка источника RUSTSTUDIO-IDE не пройдена: origin указывает на {}", origin.trim()));
+    }
+    let branch = run_cmd("git", &["branch", "--show-current"], Some(source))?;
+    let branch = branch.trim();
+    let local_ref = format!("refs/heads/{branch}");
+    let upstream = run_cmd("git", &["for-each-ref", "--format=%(upstream:short)", local_ref.as_str()], Some(source))?;
+    if upstream.trim() != format!("origin/{RUSTSTUDIO_BRANCH}") {
+        return Err(format!("Проверка источника RUSTSTUDIO-IDE не пройдена: нужна ветка {RUSTSTUDIO_BRANCH}, найдено {}", upstream.trim()));
+    }
+    if !manifest_binary_names(source).iter().any(|name| name == RUSTSTUDIO_BINARY) {
+        return Err(format!("В проверенной ветке RUSTSTUDIO-IDE Cargo.toml не объявляет бинарник {RUSTSTUDIO_BINARY}"));
+    }
+    Ok(())
+}
 fn find_built_binary(app: &AppEntry, source: &Path) -> Option<PathBuf> {
     let release = source.join("target/release");
     let mut names = vec![app.binary.clone(), app.name.to_lowercase(), app.name.to_lowercase().replace('-', "")];
@@ -653,7 +715,14 @@ fn replace_executable(source: &Path, target: &Path) -> Result<(), String> {
 fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Event>, shutdown: &AtomicBool) {
     if shutdown.load(Ordering::Acquire) { return; }
     let source = paths.app(app);
-    let _ = events.send(Event::Progress(app.name.clone(), 0.08, "Сборка программы (cargo build --release)…".into()));
+    if pinned_branch(app).is_some() {
+        if let Err(error) = verify_ruststudio_source(&source) {
+            send_log(events, paths, &app.name, error.clone());
+            let _ = events.send(Event::Finished(app.name.clone(), false, "Проверка версии RUSTSTUDIO-IDE не пройдена. Подробности в журнале".into()));
+            return;
+        }
+    }
+    let _ = events.send(Event::Progress(app.name.clone(), 0.18, "Сборка программы (cargo build --release)…".into()));
     let mut command = Command::new("cargo");
     command.args(["build", "--release"]).current_dir(&source);
     if native { command.env("RUSTFLAGS", "-C target-cpu=native"); }
@@ -672,7 +741,14 @@ fn build_app(app: &AppEntry, paths: &AppPaths, native: bool, events: &Sender<Eve
                     match create_shortcut(app, paths) {
                         Ok(()) => {
                             send_log(events, paths, &app.name, "Ярлык меню KDE создан и запускает установленный исполняемый файл напрямую".into());
-                            let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into()));
+                            let marker_result = if pinned_branch(app).is_some() { fs::write(paths.install_marker(app), b"release-built\n") } else { Ok(()) };
+                            match marker_result {
+                                Ok(()) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Сборка завершена".into())); }
+                                Err(error) => {
+                                    send_log(events, paths, &app.name, format!("Сборка завершена, но не удалось сохранить подтверждение установки: {error}"));
+                                    let _ = events.send(Event::Finished(app.name.clone(), false, "Сборка завершена, но подтвердить установку не удалось. Подробности в журнале".into()));
+                                }
+                            }
                         }
                         Err(error) => {
                             send_log(events, paths, &app.name, format!("Программа собрана, но ярлык меню не создан: {error}"));
@@ -713,15 +789,21 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
                     if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
                     fallback
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    if !target_existed && target.exists() { let _ = fs::remove_dir_all(&target); }
+                    Err(error)
+                }
             };
+            if clone_result.is_ok() && pinned_branch(&app).is_some() {
+                let _ = events.send(Event::Progress(app.name.clone(), 0.16, "Получение и проверка ветки RUSTSTUDIO-IDE…".into()));
+            }
             let checkout_result = match clone_result {
-                Ok(()) => match checkout_latest_cargo_branch(&target, shutdown, !target_existed) {
+                Ok(()) => match checkout_latest_cargo_branch(&target, shutdown, !target_existed || pinned_branch(&app).is_some(), pinned_branch(&app)) {
                     Ok(selected) => Ok(selected),
                     Err(primary_error) if app.name == "NexoraStudio" && app.repo == STUDIO_REPO && !shutdown.load(Ordering::Acquire) => {
                         send_log(events, paths, &app.name, format!("В основном репозитории нет подходящей Cargo-ветки, проверяется прежний адрес: {primary_error}"));
                         if !target_existed { let _ = fs::remove_dir_all(&target); }
-                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target, shutdown, !target_existed));
+                        let fallback = clone_from(STUDIO_FALLBACK_REPO).and_then(|_| checkout_latest_cargo_branch(&target, shutdown, !target_existed, None));
                         if fallback.is_err() && !target_existed { let _ = fs::remove_dir_all(&target); }
                         fallback
                     }
@@ -736,17 +818,17 @@ fn process_job(job: Job, settings: &mut Settings, paths: &AppPaths, events: &Sen
         }
         Job::Update(app) => {
             let source = paths.app(&app);
-            match checkout_latest_cargo_branch(&source, shutdown, false) {
+            match checkout_latest_cargo_branch(&source, shutdown, pinned_branch(&app).is_some(), pinned_branch(&app)) {
                 Ok((branch, revision)) => { send_log(events, paths, &app.name, format!("Обновлена ветка {branch} до {revision}")); build_app(&app, paths, settings.native_cpu, events, shutdown); }
                 Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Обновление отменено или не удалось: подробности в журнале; локальная ветка сохранена".into())); }
             }
         }
         Job::Build(app) => {
             let source = paths.app(&app);
-            if !source.join("Cargo.toml").exists() {
-                match checkout_latest_cargo_branch(&source, shutdown, true) {
-                    Ok((branch, revision)) => send_log(events, paths, &app.name, format!("Найдена ветка с Cargo.toml: {branch} ({revision})")),
-                    Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось найти ветку с Cargo.toml".into())); return; }
+            if pinned_branch(&app).is_some() || !source.join("Cargo.toml").exists() {
+                match checkout_latest_cargo_branch(&source, shutdown, true, pinned_branch(&app)) {
+                    Ok((branch, revision)) => send_log(events, paths, &app.name, format!("Выбрана проверенная Cargo-ветка {branch} ({revision})")),
+                    Err(error) => { send_log(events, paths, &app.name, error); let _ = events.send(Event::Finished(app.name.clone(), false, "Не удалось получить проверенную ветку с Cargo.toml".into())); return; }
                 }
             }
 build_app(&app, paths, settings.native_cpu, events, shutdown);
@@ -772,6 +854,7 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
             let source_result = if source.exists() { fs::remove_dir_all(&source) } else { Ok(()) };
             let shortcut_result = remove_shortcut(&app);
             let _ = fs::remove_file(paths.binary(&app));
+            let _ = fs::remove_file(paths.install_marker(&app));
             if let Some(home) = dirs::home_dir() { let _ = fs::remove_file(home.join(".local/bin").join(&app.binary)); }
             match (source_result, shortcut_result) {
                 (Ok(()), Ok(())) => { let _ = events.send(Event::Finished(app.name.clone(), true, "Программа удалена из Nexora; проекты сохранены".into())); }
@@ -840,7 +923,7 @@ build_app(&app, paths, settings.native_cpu, events, shutdown);
             if let Some(root) = repo_root() {
                 let result = (|| -> Result<(), String> {
                     let local = run_cmd("git", &["rev-parse", "HEAD"], Some(&root))?;
-                    let (branch, remote) = checkout_latest_cargo_branch(&root, shutdown, false)?;
+                    let (branch, remote) = checkout_latest_cargo_branch(&root, shutdown, false, None)?;
                     if local.trim() == remote.trim() { return Err("Nexora уже актуальна".into()); }
                     let _ = events.send(Event::Log("Nexora".into(), format!("Выбрана последняя ветка: {branch}")));
                     let mut command = Command::new("cargo");
@@ -898,6 +981,7 @@ fn description(name: &str) -> &'static str {
         "NexoraShot" => "Редактор фото, превью и обложек",
         "NexoraGrab" => "Загрузка видео и музыки по ссылке в 4K и MP3",
         "NexoraConvert" => "Конвертер и сжатие видео, аудио и фото",
+        "RUSTSTUDIO-IDE" => "IDE для Python и редактирования текстовых файлов",
         _ => "Приложение из каталога Nexora",
     }
 }
@@ -1099,6 +1183,7 @@ struct Nexora {
     states: HashMap<String, AppState>,
     jobs: Sender<Job>,
     events: Receiver<Event>,
+    event_sender: Sender<Event>,
     page: usize,
     logs: HashMap<String, VecDeque<String>>,
     log_bytes: HashMap<String, usize>,
@@ -1122,7 +1207,7 @@ struct Nexora {
     shutdown: Arc<AtomicBool>,
 }
 impl Nexora {
-    fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, jobs: Sender<Job>, events: Receiver<Event>, event_sender: Sender<Event>, paths: AppPaths, shutdown: Arc<AtomicBool>) -> Self {
         let mut settings = load_settings(&paths);
         paths.ensure();
         for app in &settings.apps { let _ = fs::create_dir_all(paths.project(app)); }
@@ -1136,7 +1221,7 @@ impl Nexora {
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         cc.egui_ctx.set_fonts(fonts);
         if settings.apps.is_empty() { settings = Settings::default(); save_settings(&settings, &paths); }
-        Self { settings, paths, states: HashMap::new(), jobs, events, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
+        Self { settings, paths, states: HashMap::new(), jobs, events, event_sender, page: 0, logs: HashMap::new(), log_bytes: HashMap::new(), pending_packages: HashSet::new(), icons: HashMap::new(), show_logs: None, add_repo: String::new(), add_name: String::new(), add_binary: String::new(), add_dialog_open: false, search: String::new(), notice: String::new(), self_update: false, self_update_busy: false, system_info: SystemInfo::default(), system_checked: false, system_check_pending: false, workspace_cache: Vec::new(), workspace_scanned: false, workspace_loading: false, shutdown }
     }
     fn enqueue_job(&mut self, job: Job) -> bool {
         match self.jobs.try_send(job) {
@@ -1145,18 +1230,54 @@ impl Nexora {
             Err(crossbeam_channel::TrySendError::Disconnected(_)) => { self.notice = "Фоновый обработчик уже остановлен".into(); false }
         }
     }
+    fn start_self_update_check(&mut self) {
+        if self.self_update_busy { return; }
+        self.self_update_busy = true;
+        self.notice = "Проверяю только ветку Nexora на GitHub…".into();
+        let events = self.event_sender.clone();
+        let paths = self.paths.clone();
+        let shutdown = self.shutdown.clone();
+        let started = thread::Builder::new().name("nexora-update-check".into()).spawn(move || {
+            match check_nexora_update(&shutdown) {
+                Ok((branch, update)) => {
+                    let _ = events.send(Event::SelfUpdateChecked(update));
+                    let message = if update {
+                        format!("Для Nexora доступно обновление из {branch}. Чтобы собрать и установить его, нажмите «Обновить Nexora».")
+                    } else {
+                        format!("Nexora актуальна ({branch}).")
+                    };
+                    let _ = events.send(Event::Notice(message));
+                }
+                Err(error) => {
+                    send_log(&events, &paths, "Nexora", format!("Проверка обновления не выполнена: {error}"));
+                    let _ = events.send(Event::Notice(format!("Не удалось проверить обновление Nexora: {error}. Подробности — в журнале Nexora.")));
+                }
+            }
+            let _ = events.send(Event::SelfUpdateCheckCompleted);
+        });
+        if let Err(error) = started {
+            self.self_update_busy = false;
+            let message = format!("Не удалось запустить проверку Nexora: {error}");
+            send_log(&self.event_sender, &self.paths, "Nexora", message.clone());
+            self.notice = message;
+        }
+    }
     fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
         if let Some(icon) = self.icons.get(&app.name) { return icon.clone(); }
         let path = self.paths.app(app).join("assets/icon.png");
-        let decoded = fs::metadata(&path).ok().filter(|metadata| metadata.len() <= 8 * 1024 * 1024)
-            .and_then(|_| image::image_dimensions(&path).ok())
-            .filter(|(width, height)| *width <= 2048 && *height <= 2048)
-            .and_then(|_| image::open(&path).ok())
-            .map(|image| {
-                let rgba = image.thumbnail(256, 256).to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                ctx.load_texture(format!("icon:{}", app.name), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
-            });
+        let image = if pinned_branch(app).is_some() {
+            image::load_from_memory(RUSTSTUDIO_ICON).ok()
+        } else {
+            fs::metadata(&path).ok().filter(|metadata| metadata.len() <= 8 * 1024 * 1024)
+                .and_then(|_| image::image_dimensions(&path).ok())
+                .filter(|(width, height)| *width <= 2048 && *height <= 2048)
+                .and_then(|_| image::open(&path).ok())
+        };
+        let decoded = image.map(|image| {
+            let rgba = image.thumbnail(256, 256).to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ctx.load_texture(format!("icon:{}", app.name), egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR)
+        });
         if self.icons.len() >= 64 {
             if let Some(oldest) = self.icons.keys().next().cloned() { self.icons.remove(&oldest); }
         }
@@ -1434,9 +1555,18 @@ impl Nexora {
                 if ui.button("Проверить систему CachyOS").clicked() { self.page = 3; }
                 if ui.button("Папки Nexora").clicked() { self.page = 4; }
                 if ui.button("Добавить программу из GitHub").clicked() { self.page = 0; self.add_dialog_open = true; }
-                let label = if self.self_update { "Обновить Nexora" } else { "Проверить обновление Nexora" };
-                if ui.add_enabled(!self.self_update_busy, egui::Button::new(label)).clicked() && self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
+                let check_label = if self.self_update_busy { "Проверка Nexora…" } else { "Проверить обновление Nexora" };
+                if ui.add_enabled(!self.self_update_busy, egui::Button::new(check_label)).clicked() {
+                    self.start_self_update_check();
+                }
+                if self.self_update {
+                    let update_label = if self.self_update_busy { "Подождите…" } else { "Обновить Nexora" };
+                    if ui.add_enabled(!self.self_update_busy, egui::Button::new(update_label)).clicked() {
+                        if self.enqueue_job(Job::SelfUpdate) { self.self_update_busy = true; }
+                    }
+                }
             });
+            ui.label(egui::RichText::new("Проверка Nexora только запрашивает версию GitHub; сборка и установка запускаются отдельно кнопкой обновления.").small().color(egui::Color32::GRAY));
         });
     }
 }
@@ -1482,11 +1612,12 @@ impl eframe::App for Nexora {
                     self.icons.remove(&app);
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false; state.progress = if ok { 1.0 } else { 0.0 }; state.error = !ok; state.status = status.clone();
-                    if status.starts_with("Сборка завершена") { state.installed = true; state.update = false; }
+                    if ok && status == "Сборка завершена" { state.installed = true; state.update = false; }
                     if status.starts_with("Программа удалена") { state.installed = false; state.update = false; }
                     self.notice = status; let _ = self.enqueue_job(Job::Scan);
                 }
                 Event::SelfUpdateChecked(update) => self.self_update = update,
+                Event::SelfUpdateCheckCompleted => self.self_update_busy = false,
                 Event::SelfUpdateCompleted(update) => { self.self_update = update; self.self_update_busy = false; },
                 Event::WorkspaceScanned(items) => { self.workspace_cache = items; self.workspace_scanned = true; self.workspace_loading = false; },
                 Event::SystemChecked(info) => { self.system_info = info; self.system_checked = true; self.system_check_pending = false; },
@@ -1587,6 +1718,7 @@ fn main() -> eframe::Result<()> {
     let (jobs_tx, jobs_rx) = bounded(32);
     let (events_tx, events_rx) = bounded(1024);
     let worker_paths = paths.clone();
+    let ui_events = events_tx.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let worker_shutdown = shutdown.clone();
     thread::Builder::new().name("nexora-worker".into()).spawn(move || worker(jobs_rx, events_tx, worker_paths, worker_shutdown)).expect("Не удалось запустить обработчик приложений");
@@ -1603,12 +1735,12 @@ fn main() -> eframe::Result<()> {
             .with_icon(Arc::new(window_icon)),
         ..Default::default()
     };
-    eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, paths, shutdown)))))
+    eframe::run_native("Nexora", options, Box::new(move |cc| Ok(Box::new(Nexora::new(cc, jobs_tx, events_rx, ui_events, paths, shutdown)))))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_executable_file, replace_executable, safe_folder};
+    use super::{description, is_executable_file, pinned_branch, replace_executable, safe_folder, Settings, RUSTSTUDIO_BINARY, RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO};
     use std::{fs, time::{SystemTime, UNIX_EPOCH}};
 
     #[test]
@@ -1629,6 +1761,21 @@ mod tests {
     fn ascii_folder_names_remain_unchanged() {
         assert_eq!(safe_folder("NexoraStudio"), "NexoraStudio");
         assert_eq!(safe_folder("Nexora-Studio_2"), "Nexora-Studio_2");
+    }
+
+    #[test]
+    fn ruststudio_catalog_entry_uses_the_verified_repository_branch_and_binary() {
+        let app = Settings::default().apps.into_iter().find(|app| app.name == "RUSTSTUDIO-IDE").unwrap();
+        assert_eq!(app.repo, RUSTSTUDIO_REPO);
+        assert_eq!(app.binary, RUSTSTUDIO_BINARY);
+        assert_eq!(pinned_branch(&app), Some(RUSTSTUDIO_BRANCH));
+        assert!(description(&app.name).contains("Python"));
+        assert!(description(&app.name).contains("текстовых файлов"));
+    }
+
+    #[test]
+    fn ruststudio_icon_is_embedded_as_a_valid_image() {
+        assert!(image::load_from_memory(RUSTSTUDIO_ICON).is_ok());
     }
 
     #[cfg(unix)]
