@@ -9,6 +9,11 @@ on:
 jobs:
   test-and-release:
     runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --message-format short 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          cargo test --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
           result=${PIPESTATUS[0]}
           if [[ $result -ne 0 ]]; then
             tail -n 50 "$RUNNER_TEMP/cargo-test.log" | while IFS= read -r line; do echo "::error::$line"; done
@@ -30,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo build --release --message-format short 2>&1 | tee "$RUNNER_TEMP/cargo-release.log"
+          cargo build --release --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-release.log"
           result=${PIPESTATUS[0]}
           if [[ $result -ne 0 ]]; then
             tail -n 50 "$RUNNER_TEMP/cargo-release.log" | while IFS= read -r line; do echo "::error::$line"; done
