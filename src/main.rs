@@ -3844,7 +3844,7 @@ impl Nexora {
             let exists = if root.is_dir() { "существует" } else { "не создана" };
             ui.label(egui::RichText::new(format!("• {} ({})", root.display(), exists)).small().monospace().color(egui::Color32::from_rgb(125, 190, 210)));
         }
-        ui.label(egui::RichText::new("В Projects/ сканируются папки проектов и медиа-форматы проектов (mp4, mov, mkv, wav, mlt, kdenlive и т.п.), а не документы. Документы и презентации WordCraft / PdfCraft / GridCraft / DeckCraft находятся в отдельной зоне — откройте вкладку «Craft Projects». Папки OBS Studio указаны в «Папках Nexora».").size(11.5).color(egui::Color32::from_rgb(165, 170, 182)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new("В Projects/ сканируются папки проектов и медиа-форматы проектов (mp4, mov, mkv, wav, mlt, kdenlive и т.п.), а не документы. Документы и презентации WordCraft / PdfCraft / GridCraft / DeckCraft находятся в отдельной зоне — откройте вкладку «Craft Projects». Папки OBS Studio указаны в «Папках Nexora».").size(11.5).color(egui::Color32::from_rgb(165, 170, 182))).wrap());
         if ui.button("Перейти на вкладку «Craft Projects»").clicked() { self.page = 5; }
         ui.add_space(10.0);
         if (refresh || !self.workspace_scanned) && !self.workspace_loading {
@@ -3940,15 +3940,15 @@ impl Nexora {
             ui.label(egui::RichText::new("Craft Projects — третья зона (документы, таблицы, презентации)").size(14.0).strong().color(egui::Color32::from_rgb(125, 196, 235)));
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Три разные зоны, которые нельзя путать:").strong().size(12.0));
-            ui.label(egui::RichText::new(format!("1. «Мои файлы и проекты» (вкладка 1) — только рабочие папки Hub Projects ({}) и записи Media/Recordings и Media/Audio ({}). Здесь лежат видео-/аудио-проекты и записи программ Nexora, а НЕ документы и таблицы Craft.", projects_path.display(), media_path.display())).size(11.8).color(egui::Color32::from_rgb(185, 192, 204)).wrap());
-            ui.label(egui::RichText::new(format!("2. Craft Projects (вкладка «Craft Projects») — настоящая зона документов, таблиц и презентаций в стандартном XDG-каталоге «Документы»: {}. Именно здесь программы Craft и пользователь ищут файлы `.docx`, `.odt`, `.pdf`, `.xlsx`, `.pptx`, `.deckcraft` и др.", craft_root.display())).size(11.8).color(egui::Color32::from_rgb(195, 224, 240)).wrap());
-            ui.label(egui::RichText::new(format!("3. Папка исходников и сборки конкретной программы — Apps/<имя> (например {}), куда Hub клонирует Git-репозиторий для сборки в Bin/. Это код программы, а не пользовательские документы и не настройки приложения.", self.paths.apps.display())).size(11.8).color(egui::Color32::from_rgb(185, 192, 204)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(format!("1. «Мои файлы и проекты» (вкладка 1) — только рабочие папки Hub Projects ({}) и записи Media/Recordings и Media/Audio ({}). Здесь лежат видео-/аудио-проекты и записи программ Nexora, а НЕ документы и таблицы Craft.", projects_path.display(), media_path.display())).size(11.8).color(egui::Color32::from_rgb(185, 192, 204))).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(format!("2. Craft Projects (вкладка «Craft Projects») — настоящая зона документов, таблиц и презентаций в стандартном XDG-каталоге «Документы»: {}. Именно здесь программы Craft и пользователь ищут файлы `.docx`, `.odt`, `.pdf`, `.xlsx`, `.pptx`, `.deckcraft` и др.", craft_root.display())).size(11.8).color(egui::Color32::from_rgb(195, 224, 240))).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(format!("3. Папка исходников и сборки конкретной программы — Apps/<имя> (например {}), куда Hub клонирует Git-репозиторий для сборки в Bin/. Это код программы, а не пользовательские документы и не настройки приложения.", self.paths.apps.display())).size(11.8).color(egui::Color32::from_rgb(185, 192, 204))).wrap());
             if is_fallback {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("Сейчас используется ЗАПАСНОЙ путь {} (потому что `document_dir` системы не определена). Flatpak-манифесты Craft дают программам доступ к `xdg-documents` (`~/.config/user-dirs.dirs` или ~/Documents), поэтому в запасной папке внутри ~/.local/share пакеты Flatpak могут не видеть документы (нет права `--filesystem=home`).", craft_root.display())).size(11.2).color(egui::Color32::from_rgb(236, 186, 108)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Сейчас используется ЗАПАСНОЙ путь {} (потому что `document_dir` системы не определена). Flatpak-манифесты Craft дают программам доступ к `xdg-documents` (`~/.config/user-dirs.dirs` или ~/Documents), поэтому в запасной папке внутри ~/.local/share пакеты Flatpak могут не видеть документы (нет права `--filesystem=home`).", craft_root.display())).size(11.2).color(egui::Color32::from_rgb(236, 186, 108))).wrap());
             } else {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("Сейчас определена стандартная папка «Документы» системы, поэтому Craft Projects размещается в {} — доступ к `xdg-documents` есть в официальных Flatpak-манифестах этих четырёх программ.", craft_root.display())).size(11.2).color(egui::Color32::from_rgb(135, 205, 160)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Сейчас определена стандартная папка «Документы» системы, поэтому Craft Projects размещается в {} — доступ к `xdg-documents` есть в официальных Flatpak-манифестах этих четырёх программ.", craft_root.display())).size(11.2).color(egui::Color32::from_rgb(135, 205, 160))).wrap());
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -3968,9 +3968,9 @@ impl Nexora {
         egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(28, 24, 22)).stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(94, 70, 40))).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
             ui.label(egui::RichText::new("Данные оригинального OBS Studio (вне Craft Projects и «Моих файлов и проектов»)").size(14.0).strong().color(egui::Color32::from_rgb(242, 192, 118)));
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(format!("Официальный OBS Studio в нашем каталоге ставится из Flatpak Flathub `com.obsproject.Studio` (не из Craft Projects). У обычного пакета OBS на Linux настройки лежат в {config}/obs-studio (проверено по коду upstream OBS 33.0.3: libobs/util/platform-nix.c использует $XDG_CONFIG_HOME или ~/.config через os_get_config_path, а frontend/OBSApp.cpp запрашивает каталоги «obs-studio/basic», «obs-studio/basic/profiles», «obs-studio/basic/scenes» и файлы «obs-studio/global.ini», «obs-studio/user.ini»).", config = home.join(".config").display())).size(11.8).color(egui::Color32::from_rgb(204, 198, 188)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(format!("Официальный OBS Studio в нашем каталоге ставится из Flatpak Flathub `com.obsproject.Studio` (не из Craft Projects). У обычного пакета OBS на Linux настройки лежат в {config}/obs-studio (проверено по коду upstream OBS 33.0.3: libobs/util/platform-nix.c использует $XDG_CONFIG_HOME или ~/.config через os_get_config_path, а frontend/OBSApp.cpp запрашивает каталоги «obs-studio/basic», «obs-studio/basic/profiles», «obs-studio/basic/scenes» и файлы «obs-studio/global.ini», «obs-studio/user.ini»).", config = home.join(".config").display())).size(11.8).color(egui::Color32::from_rgb(204, 198, 188))).wrap());
             ui.add_space(5.0);
-            ui.label(egui::RichText::new("Профили (параметры кодирования и вывода) лежат в `basic/profiles`, коллекции сцен — в `basic/scenes` (`.json`), общие настройки — в `global.ini` и `user.ini` (и отдельные профили пользователя). Для Flatpak (`com.obsproject.Studio`) HOME песочницы находится в `~/.var/app/com.obsproject.Studio`, поэтому там пути повторяются под `config/obs-studio`.").size(11.8).color(egui::Color32::from_rgb(195, 188, 176)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new("Профили (параметры кодирования и вывода) лежат в `basic/profiles`, коллекции сцен — в `basic/scenes` (`.json`), общие настройки — в `global.ini` и `user.ini` (и отдельные профили пользователя). Для Flatpak (`com.obsproject.Studio`) HOME песочницы находится в `~/.var/app/com.obsproject.Studio`, поэтому там пути повторяются под `config/obs-studio`.").size(11.8).color(egui::Color32::from_rgb(195, 188, 176))).wrap());
             ui.add_space(8.0);
             for path in &candidates {
                 let exists = path.is_dir();
@@ -3987,7 +3987,7 @@ impl Nexora {
                 });
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Hub ТОЛЬКО проверяет существование этих путей (`is_dir()`) и показывает их на экране, чтобы вы видели, где живёт ваш оригинальный OBS. Hub НИЧЕГО не перемещает, не копирует, не переименовывает и не импортирует оттуда в Craft Projects или «Мои файлы и проекты». Установка или запуск OBS из Flatpak использует штатные механизмы Flatpak (`flatpak install` и `flatpak run com.obsproject.Studio`), которые сами хранят свои данные в стандартном каталоге данных Flatpak.").size(11.5).color(egui::Color32::from_rgb(232, 190, 128)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new("Hub ТОЛЬКО проверяет существование этих путей (`is_dir()`) и показывает их на экране, чтобы вы видели, где живёт ваш оригинальный OBS. Hub НИЧЕГО не перемещает, не копирует, не переименовывает и не импортирует оттуда в Craft Projects или «Мои файлы и проекты». Установка или запуск OBS из Flatpak использует штатные механизмы Flatpak (`flatpak install` и `flatpak run com.obsproject.Studio`), которые сами хранят свои данные в стандартном каталоге данных Flatpak.").size(11.5).color(egui::Color32::from_rgb(232, 190, 128))).wrap());
         });
     }
 
@@ -4033,7 +4033,7 @@ impl Nexora {
             ui.add(egui::Label::new(egui::RichText::new("Внимание про Flatpak-доступ: у системы сейчас не определён каталог «Документы» (`dirs::document_dir()` вернул None), поэтому выбран запасной путь внутри каталога локальных данных Hub (`~/.local/share/nexora/Craft Projects`). В официальных Flatpak-манифестах WordCraft, PdfCraft, GridCraft и DeckCraft указан доступ `--filesystem=xdg-documents` (доступ к папке «Документы»), а НЕ к всему `~/.local/share` или `--filesystem=home`. Значит Flatpak-пакеты могут НЕ видеть файлы в запасной папке. Рекомендуется настроить системную папку «Документы» или добавить папку внутри Документов через кнопку «Добавить папку для программы Craft…». Hub права Flatpak сам не меняет.").size(11.6).color(egui::Color32::from_rgb(242, 182, 96))).wrap());
         } else {
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Почему путь именно здесь: у всех четырёх Flatpak-манифестов Craft (`ai.storyteller.*`, проверено по файлам `packaging/linux/flatpak/*.yml` релизов WordCraft v0.21.0, PdfCraft v0.23.2, GridCraft v0.20.0, DeckCraft v0.20.0) есть разрешение `--filesystem=xdg-documents` (Flatpak имеет доступ к стандартной папке «Документы» пользователя). Поэтому выбран путь `<Документы>/Nexora/Craft Projects`.").size(11.4).color(egui::Color32::from_rgb(142, 200, 172)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new("Почему путь именно здесь: у всех четырёх Flatpak-манифестов Craft (`ai.storyteller.*`, проверено по файлам `packaging/linux/flatpak/*.yml` релизов WordCraft v0.21.0, PdfCraft v0.23.2, GridCraft v0.20.0, DeckCraft v0.20.0) есть разрешение `--filesystem=xdg-documents` (Flatpak имеет доступ к стандартной папке «Документы» пользователя). Поэтому выбран путь `<Документы>/Nexora/Craft Projects`.").size(11.4).color(egui::Color32::from_rgb(142, 200, 172))).wrap());
         }
 
         ui.add_space(14.0);
@@ -4048,7 +4048,7 @@ impl Nexora {
                     ui.label(egui::RichText::new(format!("{app_name} — {badge}")).strong().color(color));
                     ui.label(egui::RichText::new(folder.display().to_string()).monospace().size(11.5).color(egui::Color32::from_rgb(115, 185, 210)));
                 });
-                ui.label(egui::RichText::new(craft_projects::craft_format_summary(&app_name)).size(11.2).color(egui::Color32::from_rgb(165, 170, 182)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(craft_projects::craft_format_summary(&app_name)).size(11.2).color(egui::Color32::from_rgb(165, 170, 182))).wrap());
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(format!("Открыть папку {app_name}")).clicked() { let _ = self.enqueue_job(Job::OpenCraftExistingFolder(folder.clone())); }
                     if ui.button(format!("Добавить другую папку для {app_name}…")).clicked() {
@@ -4059,7 +4059,7 @@ impl Nexora {
                     }
                     if let Some(craft_app_entry) = self.settings.apps.iter().find(|a| a.name == app_name && !is_archived_catalog_app(a)).cloned() {
                         if ui.button(format!("Карточка {app_name} (проверенный источник)")).clicked() {
-                            let status = self.states.get(app_name).map(|s| installation_status_label(&craft_app_entry, s.origin)).unwrap_or("Не установлено");
+                            let status = self.states.get(&app_name).map(|s| installation_status_label(&craft_app_entry, s.origin)).unwrap_or("Не установлено");
                             self.notice = format!("{}: {} · Источник: {}", craft_app_entry.name, status, craft_app_entry.repo);
                             self.search = app_name.clone();
                             self.page = 0;
@@ -4075,16 +4075,16 @@ impl Nexora {
             .id_salt("craft_linking_rules")
             .default_open(true)
             .show(ui, |ui| {
-                ui.label(egui::RichText::new("Приоритет ровно такой: (1) путь лежит внутри подпапки приложения `<Craft Projects>/<WordCraft|PdfCraft|GridCraft|DeckCraft>/…` → принадлежит этой программе независимо от расширения; (2) иначе лежит внутри папки, которую вы сами добавили для этой программы (при вложенности побеждает самая вложенная папка) → принадлежит ей; (3) иначе — только по расширению из проверенного списка диалога Open этой программы.").size(12.0).wrap());
-                ui.label(egui::RichText::new(format!("WordCraft (фильтр «Documents» диалога Open v0.21.0, {} расширений — список импорта контактов csv/xlsx НЕ включён): {}.", craft_projects::craft_extensions("WordCraft").len(), craft_projects::craft_extensions("WordCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198)).wrap());
-                ui.label(egui::RichText::new(format!("GridCraft (.mime.xml, Info.plist, Open v0.20.0): {}. PdfCraft (Info.plist `CFBundleTypeRole=Editor`, MimeType `application/pdf`, Open v0.23.2): `pdf` — PDF-документы, НЕ «проектный формат .pdfcraft», такого расширения не существует.", craft_projects::craft_extensions("GridCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198)).wrap());
-                ui.label(egui::RichText::new(format!("DeckCraft (`.mime.xml` `application/x-deckcraft` и Open v0.20.0): {} — `deckcraft` это нативный формат файла презентации DeckCraft.", craft_projects::craft_extensions("DeckCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198)).wrap());
-                ui.label(egui::RichText::new("Примеры честной связи: `word-черновик.csv` вне папок WordCraft — НЕ документ WordCraft (по расширению это таблица CSV, относится к GridCraft); отчёт `.pdf` вне папок — только PdfCraft; файл `.deckcraft` — только DeckCraft. По папке можно найти и другие открываемые приложением форматы (например PDF, экспортированный в подпапку WordCraft), но по расширению вне папок каждый файл однозначен. Hub никогда не перемещает и не удаляет файлы.").size(11.5).color(egui::Color32::from_rgb(210, 192, 140)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Приоритет ровно такой: (1) путь лежит внутри подпапки приложения `<Craft Projects>/<WordCraft|PdfCraft|GridCraft|DeckCraft>/…` → принадлежит этой программе независимо от расширения; (2) иначе лежит внутри папки, которую вы сами добавили для этой программы (при вложенности побеждает самая вложенная папка) → принадлежит ей; (3) иначе — только по расширению из проверенного списка диалога Open этой программы.").size(12.0)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("WordCraft (фильтр «Documents» диалога Open v0.21.0, {} расширений — список импорта контактов csv/xlsx НЕ включён): {}.", craft_projects::craft_extensions("WordCraft").len(), craft_projects::craft_extensions("WordCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("GridCraft (.mime.xml, Info.plist, Open v0.20.0): {}. PdfCraft (Info.plist `CFBundleTypeRole=Editor`, MimeType `application/pdf`, Open v0.23.2): `pdf` — PDF-документы, НЕ «проектный формат .pdfcraft», такого расширения не существует.", craft_projects::craft_extensions("GridCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("DeckCraft (`.mime.xml` `application/x-deckcraft` и Open v0.20.0): {} — `deckcraft` это нативный формат файла презентации DeckCraft.", craft_projects::craft_extensions("DeckCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Примеры честной связи: `word-черновик.csv` вне папок WordCraft — НЕ документ WordCraft (по расширению это таблица CSV, относится к GridCraft); отчёт `.pdf` вне папок — только PdfCraft; файл `.deckcraft` — только DeckCraft. По папке можно найти и другие открываемые приложением форматы (например PDF, экспортированный в подпапку WordCraft), но по расширению вне папок каждый файл однозначен. Hub никогда не перемещает и не удаляет файлы.").size(11.5).color(egui::Color32::from_rgb(210, 192, 140))).wrap());
             });
 
         ui.add_space(10.0);
         ui.label(egui::RichText::new(format!("Дополнительные папки, добавленные вами ({})", registry.folders.values().map(Vec::len).sum::<usize>())).strong().size(13.0));
-        ui.label(egui::RichText::new(format!("Сохраняются только в файле {} (без изменения карточек каталога). Папки при добавлении не создаются, удаление записи из списка НЕ удаляет папку с диска.", craft_projects::craft_registry_file(&self.paths.config).display())).size(11.2).color(egui::Color32::GRAY).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(format!("Сохраняются только в файле {} (без изменения карточек каталога). Папки при добавлении не создаются, удаление записи из списка НЕ удаляет папку с диска.", craft_projects::craft_registry_file(&self.paths.config).display())).size(11.2).color(egui::Color32::GRAY)).wrap());
         ui.add_space(4.0);
         let mut any_registered = false;
         for app_name in craft_projects::CRAFT_APP_NAMES {
@@ -4099,7 +4099,7 @@ impl Nexora {
                 });
             }
         }
-        if !any_registered { ui.label(egui::RichText::new("Вы пока не добавляли дополнительных папок. Если ваши документы лежат в другом месте (например в `~/Документы/Работа`), добавьте эту папку сюда — файлы останутся на месте.").size(11.5).color(egui::Color32::GRAY).wrap()); }
+        if !any_registered { ui.add(egui::Label::new(egui::RichText::new("Вы пока не добавляли дополнительных папок. Если ваши документы лежат в другом месте (например в `~/Документы/Работа`), добавьте эту папку сюда — файлы останутся на месте.").size(11.5).color(egui::Color32::GRAY)).wrap()); }
 
         ui.add_space(16.0);
         if !self.craft_scanned && !self.craft_loading {
@@ -4138,8 +4138,8 @@ impl Nexora {
                         ui.label(egui::RichText::new(name).strong().size(12.5).color(egui::Color32::from_rgb(236, 238, 243)));
                         ui.label(egui::RichText::new(format!("{} · {}", human_size(item.size), relative_time(item.modified))).size(11.0).color(egui::Color32::GRAY));
                     });
-                    ui.label(egui::RichText::new(item.path.display().to_string()).size(11.2).monospace().color(egui::Color32::from_rgb(115, 185, 210)).wrap());
-                    ui.label(egui::RichText::new(format!("Обнаружен при просмотре папки: {}", item.origin_note)).size(10.8).color(egui::Color32::GRAY).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(item.path.display().to_string()).size(11.2).monospace().color(egui::Color32::from_rgb(115, 185, 210))).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Обнаружен при просмотре папки: {}", item.origin_note)).size(10.8).color(egui::Color32::GRAY)).wrap());
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Открыть файл в программе по умолчанию").clicked() { let _ = self.enqueue_job(Job::OpenCraftFile(item.path.clone())); }
                         if let Some(parent) = item.path.parent().map(Path::to_path_buf) {
@@ -4164,7 +4164,7 @@ impl Nexora {
             ui.add_space(8.0);
             ui.label(format!("Полный (абсолютный) путь к папке с файлами «{}»:", self.craft_add_app));
             ui.add(egui::TextEdit::singleline(&mut self.craft_add_path).hint_text("/home/имя/Documents/Мои документы").desired_width(f32::INFINITY));
-            ui.label(egui::RichText::new("Папка НЕ создаётся, существующие файлы НЕ перемещаются и НЕ копируются — Hub только запомнит этот путь в своём файле списка папок (`craft-folders.json`) и будет показывать реальные файлы из этой папки на вкладке Craft Projects.").small().color(egui::Color32::from_rgb(175, 185, 200)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new("Папка НЕ создаётся, существующие файлы НЕ перемещаются и НЕ копируются — Hub только запомнит этот путь в своём файле списка папок (`craft-folders.json`) и будет показывать реальные файлы из этой папки на вкладке Craft Projects.").small().color(egui::Color32::from_rgb(175, 185, 200))).wrap());
             if !self.craft_add_error.is_empty() {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(&self.craft_add_error).color(egui::Color32::from_rgb(242, 128, 112)));
@@ -4177,7 +4177,7 @@ impl Nexora {
                         self.craft_add_error = "Введите путь к папке.".into();
                     } else if !Path::new(&trimmed).is_absolute() {
                         self.craft_add_error = format!("Укажите абсолютный путь (начинается с `/`), а не относительный: {trimmed}");
-                    } else if Path::new(&trimmed).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+                    } else if trimmed.split(std::path::MAIN_SEPARATOR).any(|seg| seg == ".." || seg == ".") {
                         self.craft_add_error = "Укажите путь без сегментов «.» и «..» — путь сохраняется строго таким, какой вы указали, без подмены на соседнюю папку.".into();
                     } else if self.craft_add_app.is_empty() || !craft_projects::is_craft_app_name(&self.craft_add_app) {
                         self.craft_add_error = "Выберите одно из четырёх приложений Craft.".into();
@@ -4518,7 +4518,7 @@ impl eframe::App for Nexora {
                                 .id_salt("nexora_legacy_archive_entries")
                                 .default_open(false)
                                 .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("Это старые записи, оставшиеся только в ваших файлах настроек (их нет среди 16 карточек каталога Hub). Hub не переписывает их name, repo и binary и не использует их как карточки программ. Установка, сборка, обновление, запуск, создание ярлыков и удаление файлов из этих записей отключены.").size(12.0).color(egui::Color32::from_rgb(173, 172, 170)).wrap());
+                                    ui.add(egui::Label::new(egui::RichText::new("Это старые записи, оставшиеся только в ваших файлах настроек (их нет среди 16 карточек каталога Hub). Hub не переписывает их name, repo и binary и не использует их как карточки программ. Установка, сборка, обновление, запуск, создание ярлыков и удаление файлов из этих записей отключены.").size(12.0).color(egui::Color32::from_rgb(173, 172, 170))).wrap());
                                     ui.add_space(8.0);
                                     for entry in &archived {
                                         ui.horizontal_wrapped(|ui| {
@@ -4653,7 +4653,7 @@ impl eframe::App for Nexora {
                     ui.label(egui::RichText::new("Статус карточки «Установлено · Hub (Bin/)» и запуск «Открыть» относятся к этой копии в Bin/, а не к внешнему файлу.").small().color(egui::Color32::GRAY));
                 } else if let Some(id) = &confirm.flatpak_id {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(egui::RichText::new(format!("Будет установлен пакет Flatpak с официальным ID: {id} (установка выполняется командой flatpak, а не копированием бинарника в ~/.local/bin).")).size(12.0).wrap()));
+                    ui.add(egui::Label::new(egui::RichText::new(format!("Будет установлен пакет Flatpak с официальным ID: {id} (установка выполняется командой flatpak, а не копированием бинарника в ~/.local/bin).")).size(12.0)).wrap());
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {

@@ -144,7 +144,7 @@ impl CraftFolderRegistry {
         if !raw_path.is_absolute() {
             return Err(format!("Укажите полный (абсолютный) путь к папке, а не относительный: {}", raw_path.display()));
         }
-        if raw_path.components().any(|component| matches!(component, Component::ParentDir | Component::CurDir)) {
+        if raw_path.to_string_lossy().split(std::path::MAIN_SEPARATOR).any(|seg| seg == ".." || seg == ".") {
             return Err("Путь не должен содержать сегменты «.» или «..»: укажите точный путь к папке (Hub не подменяет путь на соседнюю папку через «..»)".into());
         }
         let clean = lexical_normalize(raw_path);
@@ -219,9 +219,10 @@ pub(crate) fn craft_registry_file(config_dir: &Path) -> PathBuf {
 ///    word/pdf/grid/deck в имени файла!). Файл `word-черновик.csv` вне папок WordCraft — это таблица
 ///    GridCraft (`csv`), а НЕ WordCraft. Файл `.pdf` вне папок — только PdfCraft.
 pub(crate) fn craft_app_for_file(path: &Path, craft_root: &Path, registered: &CraftFolderRegistry) -> Option<&'static str> {
-    for (name, folder) in craft_subfolders(craft_root) {
+    for (app, folder_name) in CRAFT_SUBFOLDERS {
+        let folder = craft_root.join(folder_name);
         if is_inside(path, &folder) {
-            return CRAFT_APP_NAMES.iter().find(|candidate| **candidate == name).copied();
+            return Some(app);
         }
     }
     let mut best_registered: Option<(usize, &'static str)> = None;
