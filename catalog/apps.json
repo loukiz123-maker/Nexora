@@ -1,37 +1,98 @@
 [
   {
+    "name": "NexoraStudio",
+    "repo": "https://github.com/loukiz123-maker/NexoraStudio.git",
+    "binary": "nexora-studio",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "NexoraMusic",
+    "repo": "https://github.com/loukiz123-maker/NexoraMusic.git",
+    "binary": "nexora-music",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "NexoraGrab",
+    "repo": "https://github.com/loukiz123-maker/NexoraGrab.git",
+    "binary": "nexora-grab",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "RUSTSTUDIO-IDE",
+    "repo": "https://github.com/loukiz123-maker/RUSTSTUDIO-IDE.git",
+    "binary": "ruststudio",
+    "availability": "available"
+  },
+  {
     "name": "OBS Studio",
     "repo": "flatpakref://com.obsproject.Studio",
-    "binary": "obs"
+    "binary": "obs",
+    "availability": "available"
   },
   {
     "name": "VLC",
     "repo": "system://vlc",
-    "binary": "vlc"
+    "binary": "vlc",
+    "availability": "available"
   },
   {
     "name": "WordCraft",
     "repo": "flatpak://https://github.com/storytold/wordcraft/releases/download/v0.21.0/wordcraft-0.21.0-linux-x86_64.flatpak|333a50c7ddff0d8db76d0c0ef2b9001da1fa2296f3a8e1ed1d27f02c40d613c0",
-    "binary": "wordcraft"
+    "binary": "wordcraft",
+    "availability": "available"
   },
   {
     "name": "PdfCraft",
     "repo": "flatpak://https://github.com/storytold/pdfcraft/releases/download/v0.23.2/pdfcraft-0.23.2-linux-x86_64.flatpak|ca9def9327b0ea24760aec2af06dab297b278bc245cad43026eb4b2a476a6475",
-    "binary": "pdfcraft"
+    "binary": "pdfcraft",
+    "availability": "available"
   },
   {
     "name": "GridCraft",
     "repo": "flatpak://https://github.com/storytold/gridcraft/releases/download/v0.20.0/gridcraft-0.20.0-linux-x86_64.flatpak|6228f93d8452f2d52fa341d05c85747ae16d5997c8328a1dd1d05dbdf028ff8c",
-    "binary": "gridcraft"
+    "binary": "gridcraft",
+    "availability": "available"
   },
   {
     "name": "DeckCraft",
-    "repo": "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8a1e88e8e963a4545cf7b2c532a1d1acd22912e8297",
-    "binary": "deckcraft"
+    "repo": "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8e1a88e8e963a4545cf7b2c532a1d1acd22912e8297",
+    "binary": "deckcraft",
+    "availability": "available"
   },
   {
     "name": "EasyEffects",
     "repo": "flatpakref://com.github.wwmm.easyeffects",
-    "binary": "easyeffects"
+    "binary": "easyeffects",
+    "availability": "available"
+  },
+  {
+    "name": "NexoraBrowser",
+    "repo": "",
+    "binary": "",
+    "availability": "in_development"
+  },
+  {
+    "name": "NexoraAudio",
+    "repo": "https://github.com/loukiz123-maker/NexoraAudio.git",
+    "binary": "",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "NexoraFonts",
+    "repo": "https://github.com/loukiz123-maker/NexoraFonts.git",
+    "binary": "",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "NexoraVoice",
+    "repo": "https://github.com/loukiz123-maker/NexoraVoice.git",
+    "binary": "",
+    "availability": "source_unverified"
+  },
+  {
+    "name": "NexoraColor",
+    "repo": "https://github.com/loukiz123-maker/NexoraColor.git",
+    "binary": "",
+    "availability": "source_unverified"
   }
 ]
