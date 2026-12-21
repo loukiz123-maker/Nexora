@@ -12691,7 +12691,7 @@ mod tests {
         );
         let sha_child = sp_local_git(&repo, &["rev-parse", "HEAD"], None);
 
-        // Разошедшаяся ветка от базового коммита с датой из далёкого будущего (2200).
+        // Параллельная ветка от базового коммита sha_old (дата новее 2099-01-01), разошедшаяся с sha_child.
         sp_local_git(&repo, &["checkout", "-b", "side", &sha_old], None);
         fs::write(repo.join("side.txt"), b"side branch\n").unwrap();
         sp_local_git(&repo, &["add", "side.txt"], None);
@@ -12724,9 +12724,9 @@ mod tests {
             super::CommitAncestry::SameCommit
         );
         assert_eq!(
-            super::git_commit_relation(&repo, &sha_old, &sha_div),
+            super::git_commit_relation(&repo, &sha_child, &sha_div),
             super::CommitAncestry::Diverged,
-            "разошедшаяся ветка с датой 2200 — это Diverged, а не Descendant по дате"
+            "side разошлась с установленным sha_child — Diverged, а не Descendant по дате"
         );
         assert_eq!(
             super::git_commit_relation(&repo, &sha_old, "bad-sha"),
@@ -12764,16 +12764,21 @@ mod tests {
         assert_eq!(p.commit_sha.as_deref(), Some(sha_child.as_str()));
         assert_eq!(p.action, super::SourcePlanAction::Update);
 
+        let baseline_child = super::InstalledBaseline {
+            commit_sha: Some(sha_child.clone()),
+            version: Some("1.1.0".into()),
+            ..baseline.clone()
+        };
         let mut cand_div = sp_valid_candidate(&policy.expected_binary, '3', "99.0.0");
         cand_div.commit_sha = Some(sha_div.clone());
-        cand_div.ancestry = super::git_commit_relation(&repo, &sha_old, &sha_div);
+        cand_div.ancestry = super::git_commit_relation(&repo, &sha_child, &sha_div);
         cand_div.date_text = Some("2200-01-01".into());
         let err_div = super::select_source_plan(
             studio,
             &policy,
             false,
             std::slice::from_ref(&cand_div),
-            &baseline,
+            &baseline_child,
         )
         .expect_err(
             "разошедшийся коммит с версией 99.0.0 и датой 2200 НЕ ставится поверх установленного",
