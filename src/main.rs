@@ -2489,9 +2489,12 @@ impl Nexora {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        let (prefix, suffix) = app.name.split_at(app.name.char_indices().find(|(_, c)| !c.is_ascii_alphabetic()).map(|(i, _)| i).unwrap_or_else(|| app.name.len().min(6)));
-                        ui.label(egui::RichText::new(prefix).strong().color(egui::Color32::from_rgb(115, 153, 255)));
-                        ui.label(egui::RichText::new(suffix).strong().color(egui::Color32::from_rgb(241, 243, 249)));
+                        if let Some(suffix) = app.name.strip_prefix("Nexora").filter(|suffix| !suffix.is_empty()) {
+                            ui.label(egui::RichText::new("Nexora").strong().color(egui::Color32::from_rgb(115, 153, 255)));
+                            ui.label(egui::RichText::new(suffix).strong().color(egui::Color32::from_rgb(241, 243, 249)));
+                        } else {
+                            ui.label(egui::RichText::new(&app.name).strong().color(egui::Color32::from_rgb(241, 243, 249)));
+                        }
                     });
                     ui.add(egui::Label::new(egui::RichText::new(description(&app.name)).small().color(egui::Color32::from_rgb(157, 164, 178))).truncate());
                 });
