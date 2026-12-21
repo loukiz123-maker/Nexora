@@ -916,23 +916,39 @@ fn command_display(command: &Command) -> String {
     for arg in command.get_args() { parts.push(arg.to_string_lossy().into_owned()); }
     parts.join(" ")
 }
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars { return value.to_string(); }
+    let mut out: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+fn keep_suffix_chars(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars { return value.to_string(); }
+    let tail: String = value.chars().skip(count - max_chars.saturating_sub(2)).collect();
+    format!("…\n{tail}")
+}
 fn build_process_error_summary(label: &str, code: i32, log_path: &Path, recent: &[String]) -> String {
-    let non_empty: Vec<String> = recent.iter().map(|line| line.trim()).filter(|line| !line.is_empty()).map(str::to_string).collect();
-    let tail: Vec<String> = non_empty.iter().rev().take(16).rev().cloned().collect();
-    let mut important: Vec<String> = Vec::new();
+    let non_empty: Vec<String> = recent.iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| truncate_chars(line, 180))
+        .collect();
+    let tail: Vec<String> = non_empty.iter().rev().take(14).rev().cloned().collect();
+    // Compiler failure lines that scrolled out of the small tail are appended at the end of the excerpt.
+    let mut missing_errors: Vec<String> = Vec::new();
     for line in non_empty.iter().filter(|l| l.contains("error") || l.contains("FAILED") || l.contains("panicked")) {
-        if important.len() >= 5 { break; }
-        if !important.contains(line) && !tail.contains(line) { important.push(line.clone()); }
+        if missing_errors.len() >= 4 { break; }
+        if !tail.contains(line) && !missing_errors.contains(line) { missing_errors.push(line.clone()); }
     }
-    important.extend(tail);
-    let mut excerpt = important.join("\n");
-    if excerpt.len() > 1500 {
-        let mut end = 1500;
-        while !excerpt.is_char_boundary(end) { end -= 1; }
-        excerpt.truncate(end);
-        excerpt.push_str("\n… [хвост вывода сокращён, полный вывод в файле журнала]");
+    let mut lines = tail;
+    lines.extend(missing_errors);
+    let mut excerpt = lines.join("\n");
+    // Always keep the END of the excerpt (that is where compiler/test failures are reported), never its noise front.
+    if excerpt.chars().count() > 1350 {
+        excerpt = keep_suffix_chars(&excerpt, 1350);
     }
-    if excerpt.is_empty() { excerpt = "Подробный вывод отсутствует (процесс не написал строк в stdout/stderr).".into(); }
+    if excerpt.trim().is_empty() { excerpt = "Подробный вывод отсутствует (процесс не написал строк в stdout/stderr).".into(); }
     format!("{label}: процесс завершился с кодом {code}.\nПоследние строки вывода:\n{excerpt}\nПолный журнал: {}", log_path.display())
 }
 fn stream_command(mut command: Command, app: &str, paths: &AppPaths, events: &Sender<Event>, label: &str, cancel: &CancelSignal<'_>) -> Result<(), String> {
@@ -4263,6 +4279,10 @@ mod tests {
         ];
         let s = build_process_error_summary("Сборка", 101, Path::new("/tmp/build.log"), &recent);
         assert!(s.contains("101") && s.contains("error[E0599]") && s.contains("/tmp/build.log"));
+        let noisy = vec!["x".repeat(4000), "useful error[E0001]: cause near end".to_string()];
+        let summary = build_process_error_summary("Сборка", 101, Path::new("/tmp/build.log"), &noisy);
+        assert!(summary.contains("cause near end"), "important error at end must not be cut by preceding long noise");
+        assert!(summary.len() < 2600, "summary stays compact");
     }
 
     #[test]
