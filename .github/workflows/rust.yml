@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   test-and-release:
     runs-on: ubuntu-latest
@@ -38,16 +41,15 @@ jobs:
         id: fmt
         continue-on-error: true
         shell: bash
-        run: cargo fmt --all
-      - name: Upload formatted sources (temporary)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: formatted-sources
-          if-no-files-found: error
-          path: |
-            src/main.rs
-            src/craft_projects.rs
+        run: |
+          cargo fmt --all
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src/main.rs src/craft_projects.rs
+          if ! git diff --cached --quiet; then
+            git commit -m "style: apply cargo fmt to edited files (temporary CI helper)"
+            git push origin HEAD:refs/heads/arena/ecd03f11-nexora
+          fi
       - name: Run cargo check
         id: check
         continue-on-error: true
@@ -63,10 +65,12 @@ jobs:
           label = os.environ["CHECK_LABEL"]
           lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()
           errs = [l for l in lines if ("error" in l.lower() or l.startswith("src/")) and "Compiling" not in l]
-          chosen = errs[-35:] if errs else lines[-30:]
-          text = "\n".join(chosen)[-3000:]
-          text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::error::{label} failed:%0A{text}")
+          chosen = errs if errs else lines[-40:]
+          text = "\n".join(chosen)
+          chunks = [text[i:i+2200] for i in range(0, min(len(text), 17600), 2200)] or [""]
+          for i, ch in enumerate(chunks):
+              esc = ch.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error::{label} failed ({i+1}/{len(chunks)}):%0A{esc}")
           PY
           fi
           exit "$result"
@@ -83,11 +87,22 @@ jobs:
             CHECK_LABEL="cargo test" CHECK_LOG="$RUNNER_TEMP/cargo-test.log" python3 - <<'PY'
           import os
           label = os.environ["CHECK_LABEL"]
-          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()
-          lines = [l for l in lines if "Compiling" not in l]
-          text = "\n".join(lines[-35:])[-3000:]
-          text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::error::{label} failed:%0A{text}")
+          raw = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read()
+          lines = raw.splitlines()
+          # Keep compile errors or failure details + test summary
+          is_compile = any("could not compile" in l for l in lines)
+          if is_compile:
+              chosen = [l for l in lines if ("error" in l.lower() or l.startswith("src/")) and "Compiling" not in l]
+          else:
+              chosen = [l for l in lines if ("FAILED" in l or "panicked" in l or l.strip().startswith("left") or l.strip().startswith("right") or l.startswith("---- ") or l.startswith("failures:") or l.strip().startswith("test result:") or "assert" in l.lower())]
+              # Also append last 25 non-Compiling lines
+              plain = [l for l in lines if "Compiling" not in l]
+              chosen = chosen + ["--- tail ---"] + plain[-25:]
+          text = "\n".join(dict.fromkeys(chosen))
+          chunks = [text[i:i+2200] for i in range(0, min(len(text), 17600), 2200)] or [""]
+          for i, ch in enumerate(chunks):
+              esc = ch.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error::{label} failed ({i+1}/{len(chunks)}):%0A{esc}")
           PY
           fi
           exit "$result"

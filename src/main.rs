@@ -3792,7 +3792,7 @@ fn desktop_file_has_owner_marker(path: &Path, app: &AppEntry) -> bool {
 fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
     let home =
         dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю папку".to_string())?;
-    let data_home = dirs::data_home();
+    let data_home = dirs::data_local_dir();
     create_shortcut_with_home(app, paths, &home, data_home.as_deref())?;
     refresh_desktop_cache(&home);
     Ok(())
@@ -6130,7 +6130,7 @@ fn select_source_plan(
 
     let maximals: Vec<(&SourceCandidate, Option<String>, bool)> = unique_pool
         .iter()
-        .copied()
+        .cloned()
         .filter(|(_, my_v, _)| {
             !unique_pool.iter().any(|(_, other_v, _)| match (other_v, my_v) {
                 (Some(o), Some(m)) => compare_versions(o, m) == std::cmp::Ordering::Greater,
@@ -6609,6 +6609,7 @@ fn card_install_channel_plan_text(
              • Цель установки: управляемый бинарник {} (папка Bin/ Hub — путь {}).\n\
              • Внешние копии: {fate}",
             match source_package_name(app) { Some(pn) => pn, None => app.binary.as_str() },
+            app.binary,
             app.binary,
             paths.binary(app).display()
         );
@@ -7131,7 +7132,7 @@ fn process_job(
                 return;
             }
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-            let xdg_data_home = dirs::data_home();
+            let xdg_data_home = dirs::data_local_dir();
             match remove_hub_owned_files_in(&app, paths, &home) {
                 Ok(message) => {
                     let _ = remove_shortcut_with_data_home_in(&app, &home, xdg_data_home.as_deref());
