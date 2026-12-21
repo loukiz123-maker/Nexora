@@ -9,11 +9,14 @@ on:
 jobs:
   test-and-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: short
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,28 +28,75 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ github.sha }}
           restore-keys: cargo-${{ runner.os }}-
-          save-always: true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-      - name: Run tests
+      - name: Run cargo check
+        id: check
+        continue-on-error: true
         shell: bash
         run: |
           set +e
-          cargo test --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          result=${PIPESTATUS[0]}
+          cargo check --all-targets --message-format short --color never > "$RUNNER_TEMP/cargo-check.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-check.log"
           if [[ $result -ne 0 ]]; then
-            tail -n 50 "$RUNNER_TEMP/cargo-test.log" | while IFS= read -r line; do echo "::error::$line"; done
-            exit "$result"
+            CHECK_LABEL="cargo check" CHECK_LOG="$RUNNER_TEMP/cargo-check.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()[-120:]
+          body = "\n".join(lines).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{body}")
+          PY
           fi
-      - name: Build release binary
+          exit "$result"
+      - name: Run tests
+        id: test
+        continue-on-error: true
         shell: bash
         run: |
           set +e
-          cargo build --release --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-release.log"
-          result=${PIPESTATUS[0]}
+          cargo test --message-format short --color never > "$RUNNER_TEMP/cargo-test.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-test.log"
           if [[ $result -ne 0 ]]; then
-            tail -n 50 "$RUNNER_TEMP/cargo-release.log" | while IFS= read -r line; do echo "::error::$line"; done
-            exit "$result"
+            CHECK_LABEL="cargo test" CHECK_LOG="$RUNNER_TEMP/cargo-test.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()[-150:]
+          body = "\n".join(lines).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{body}")
+          PY
+          fi
+          exit "$result"
+      - name: Build release binary
+        id: release
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          cargo build --release --message-format short --color never > "$RUNNER_TEMP/cargo-release.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-release.log"
+          if [[ $result -ne 0 ]]; then
+            CHECK_LABEL="cargo build --release" CHECK_LOG="$RUNNER_TEMP/cargo-release.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()[-120:]
+          body = "\n".join(lines).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{body}")
+          PY
+          fi
+          exit "$result"
+      - name: Summarize verification outcomes
+        shell: bash
+        run: |
+          echo "| Command | Outcome |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| \`cargo check --all-targets\` | ${{ steps.check.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| \`cargo test\` | ${{ steps.test.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| \`cargo build --release\` | ${{ steps.release.outcome }} |" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.check.outcome }}" != "success" || "${{ steps.test.outcome }}" != "success" || "${{ steps.release.outcome }}" != "success" ]]; then
+            exit 1
           fi
