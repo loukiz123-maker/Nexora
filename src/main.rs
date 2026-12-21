@@ -6208,7 +6208,7 @@ fn select_source_plan(
         ));
     }
 
-    let (chosen, chosen_ver, is_stable_channel) = maximals[0];
+    let (chosen, chosen_ver, is_stable_channel) = maximals[0].clone();
     let channel = if is_stable_channel {
         SourceChannel::Stable
     } else {
