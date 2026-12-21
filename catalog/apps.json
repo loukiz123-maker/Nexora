@@ -2,26 +2,26 @@
   {
     "name": "NexoraStudio",
     "repo": "https://github.com/loukiz123-maker/NexoraStudio.git",
-    "binary": "nexora-studio",
-    "availability": "source_unverified"
+    "binary": "kadrix-studio",
+    "availability": "available"
   },
   {
     "name": "NexoraMusic",
     "repo": "https://github.com/loukiz123-maker/NexoraMusic.git",
-    "binary": "nexora-music",
-    "availability": "source_unverified"
+    "binary": "",
+    "availability": "in_development"
   },
   {
     "name": "NexoraGrab",
     "repo": "https://github.com/loukiz123-maker/NexoraGrab.git",
-    "binary": "nexora-grab",
-    "availability": "source_unverified"
+    "binary": "nexoragrab",
+    "availability": "available"
   },
   {
     "name": "RUSTSTUDIO-IDE",
     "repo": "https://github.com/loukiz123-maker/RUSTSTUDIO-IDE.git",
     "binary": "ruststudio",
-    "availability": "available"
+    "availability": "broken_upstream"
   },
   {
     "name": "OBS Studio",
@@ -69,30 +69,30 @@
     "name": "NexoraBrowser",
     "repo": "",
     "binary": "",
-    "availability": "in_development"
+    "availability": "planned"
   },
   {
     "name": "NexoraAudio",
     "repo": "https://github.com/loukiz123-maker/NexoraAudio.git",
     "binary": "",
-    "availability": "source_unverified"
+    "availability": "in_development"
   },
   {
     "name": "NexoraFonts",
     "repo": "https://github.com/loukiz123-maker/NexoraFonts.git",
     "binary": "",
-    "availability": "source_unverified"
+    "availability": "in_development"
   },
   {
     "name": "NexoraVoice",
     "repo": "https://github.com/loukiz123-maker/NexoraVoice.git",
-    "binary": "",
-    "availability": "source_unverified"
+    "binary": "nexoravoice",
+    "availability": "available"
   },
   {
     "name": "NexoraColor",
     "repo": "https://github.com/loukiz123-maker/NexoraColor.git",
     "binary": "",
-    "availability": "source_unverified"
+    "availability": "planned"
   }
 ]

@@ -16,7 +16,6 @@ pub struct Palette {
     pub accent: Color32,
     pub selected: Color32,
     pub action: Color32,
-    pub action_hover: Color32,
     pub danger: Color32,
 }
 
@@ -33,7 +32,6 @@ impl Palette {
             accent: Color32::from_rgb(86, 151, 255),
             selected: Color32::from_rgb(34, 46, 65),
             action: Color32::from_rgb(38, 111, 224),
-            action_hover: Color32::from_rgb(49, 127, 245),
             danger: Color32::from_rgb(245, 128, 118),
         }
     }
@@ -48,17 +46,17 @@ pub fn apply(ctx: &Context) -> Palette {
     visuals.extreme_bg_color = palette.sunken;
     visuals.faint_bg_color = palette.raised;
     visuals.selection.bg_fill = palette.action;
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.line);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.line);
     visuals.widgets.inactive.weak_bg_fill = palette.raised;
     visuals.widgets.inactive.bg_fill = palette.sunken;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.line);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.line);
     visuals.widgets.hovered.weak_bg_fill = palette.selected;
     visuals.widgets.hovered.bg_fill = palette.selected;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, palette.accent);
     visuals.widgets.active.bg_fill = palette.selected;
     visuals.widgets.active.weak_bg_fill = palette.selected;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5, palette.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, palette.accent);
     for widget in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
@@ -98,7 +96,7 @@ pub fn nav_button(
         painter.rect_stroke(
             rect,
             6.0,
-            Stroke::new(1.5, palette.accent),
+            Stroke::new(1.5_f32, palette.accent),
             egui::StrokeKind::Inside,
         );
     }

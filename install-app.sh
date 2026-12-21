@@ -15,21 +15,34 @@ if [[ ! -x "$BUILD_BIN" ]]; then
   (cd "$ROOT" && cargo build --release)
 fi
 
-install -Dm755 "$BUILD_BIN" "$APP_BIN"
-install -Dm644 "$ROOT/assets/nexora.svg" "$ICON_DIR/nexora.svg"
-install -d "$APP_DIR"
-TMP_DESKTOP="$(mktemp "$APP_DIR/.nexora.XXXXXX.desktop")"
-cleanup() { [[ -z "${TMP_DESKTOP:-}" || ! -e "$TMP_DESKTOP" ]] || rm -f -- "$TMP_DESKTOP"; }
+BIN_PARENT="$(dirname "$APP_BIN")"
+install -d "$BIN_PARENT"
+TMP_BIN="$(mktemp "$BIN_PARENT/.nexora-bin.XXXXXX")"
+TMP_DESKTOP=""
+cleanup() {
+  [[ -z "${TMP_BIN:-}" || ! -e "$TMP_BIN" ]] || rm -f -- "$TMP_BIN"
+  [[ -z "${TMP_DESKTOP:-}" || ! -e "$TMP_DESKTOP" ]] || rm -f -- "$TMP_DESKTOP"
+}
 trap cleanup EXIT
+
+# Stage into the destination directory and atomically rename so an already running Hub
+# keeps executing its previous inode and a new start sees the complete new binary.
+install -m755 "$BUILD_BIN" "$TMP_BIN"
+mv -f -- "$TMP_BIN" "$APP_BIN"
+TMP_BIN=""
+
+install -d "$ICON_DIR" "$APP_DIR"
+install -m644 "$ROOT/assets/nexora.svg" "$ICON_DIR/nexora.svg"
+TMP_DESKTOP="$(mktemp "$APP_DIR/.nexora.XXXXXX.desktop")"
 cat > "$TMP_DESKTOP" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Nexora
-Comment=Кросс-дистрибутивный центр приложений для Linux
+Comment=Центр приложений Nexora для Linux
 Exec="$APP_BIN"
 Icon=nexora
 Terminal=false
-Categories=Development;Utility;
+Categories=Utility;System;
 StartupNotify=true
 StartupWMClass=nexora
 DESKTOP
@@ -47,4 +60,4 @@ if command -v kbuildsycoca6 >/dev/null 2>&1; then
 elif command -v kbuildsycoca5 >/dev/null 2>&1; then
   kbuildsycoca5 --noincremental >/dev/null 2>&1 || true
 fi
-echo "Nexora установлена: ярлык меню запускает $APP_BIN."
+echo "Nexora Hub установлен атомарно: ярлык меню запускает $APP_BIN."
