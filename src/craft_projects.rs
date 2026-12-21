@@ -36,7 +36,8 @@ pub(crate) const CRAFT_SUBFOLDERS: [(&str, &str); 4] = [
 /// Расширения (lowercase, без точки) для связи по расширению вне папок программы.
 /// Списки попарно не пересекаются: по расширению файл принадлежит максимум одному приложению.
 const WORDCRAFT_EXTS: &[&str] = &[
-    "docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml",
+    "docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html",
+    "htm", "mht", "mhtml", "tex", "json", "xml",
 ];
 const PDFCRAFT_EXTS: &[&str] = &["pdf"];
 const GRIDCRAFT_EXTS: &[&str] = &["xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"];
@@ -78,16 +79,25 @@ pub(crate) fn craft_projects_root(documents: Option<&Path>, data_local: &Path) -
 }
 
 pub(crate) fn craft_projects_root_runtime() -> PathBuf {
-    craft_projects_root(dirs::document_dir().as_deref(), &dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+    craft_projects_root(
+        dirs::document_dir().as_deref(),
+        &dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")),
+    )
 }
 
 /// Четыре подпапки `(имя приложения, путь)` в точном порядке `CRAFT_APP_NAMES`. Ничего не создаёт.
 pub(crate) fn craft_subfolders(root: &Path) -> Vec<(String, PathBuf)> {
-    CRAFT_SUBFOLDERS.iter().map(|(app, folder)| ((*app).to_string(), root.join(folder))).collect()
+    CRAFT_SUBFOLDERS
+        .iter()
+        .map(|(app, folder)| ((*app).to_string(), root.join(folder)))
+        .collect()
 }
 
 pub(crate) fn craft_folder_for(app_name: &str, root: &Path) -> Option<PathBuf> {
-    CRAFT_SUBFOLDERS.iter().find(|(name, _)| *name == app_name).map(|(_, folder)| root.join(folder))
+    CRAFT_SUBFOLDERS
+        .iter()
+        .find(|(name, _)| *name == app_name)
+        .map(|(_, folder)| root.join(folder))
 }
 
 /// Зарегистрированные пользователем папки для каждой из 4 программ Craft.
@@ -142,9 +152,16 @@ impl CraftFolderRegistry {
             return Err("Путь папки не указан.".into());
         }
         if !raw_path.is_absolute() {
-            return Err(format!("Укажите полный (абсолютный) путь к папке, а не относительный: {}", raw_path.display()));
+            return Err(format!(
+                "Укажите полный (абсолютный) путь к папке, а не относительный: {}",
+                raw_path.display()
+            ));
         }
-        if raw_path.to_string_lossy().split(std::path::MAIN_SEPARATOR).any(|seg| seg == ".." || seg == ".") {
+        if raw_path
+            .to_string_lossy()
+            .split(std::path::MAIN_SEPARATOR)
+            .any(|seg| seg == ".." || seg == ".")
+        {
             return Err("Путь не должен содержать сегменты «.» или «..»: укажите точный путь к папке (Hub не подменяет путь на соседнюю папку через «..»)".into());
         }
         let clean = lexical_normalize(raw_path);
@@ -191,11 +208,18 @@ impl CraftFolderRegistry {
 
     pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать каталог настроек Hub {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Не удалось создать каталог настроек Hub {}: {e}",
+                    parent.display()
+                )
+            })?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("Не удалось подготовить список папок Craft: {e}"))?;
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Не удалось подготовить список папок Craft: {e}"))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(|e| format!("Не удалось записать список папок Craft: {e}"))?;
+        fs::write(&tmp, text)
+            .map_err(|e| format!("Не удалось записать список папок Craft: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             format!("Не удалось сохранить список папок Craft: {e}")
@@ -218,7 +242,11 @@ pub(crate) fn craft_registry_file(config_dir: &Path) -> PathBuf {
 /// 3. Иначе — только по расширению файла (без учёта регистра расширения, БЕЗ поиска слов
 ///    word/pdf/grid/deck в имени файла!). Файл `word-черновик.csv` вне папок WordCraft — это таблица
 ///    GridCraft (`csv`), а НЕ WordCraft. Файл `.pdf` вне папок — только PdfCraft.
-pub(crate) fn craft_app_for_file(path: &Path, craft_root: &Path, registered: &CraftFolderRegistry) -> Option<&'static str> {
+pub(crate) fn craft_app_for_file(
+    path: &Path,
+    craft_root: &Path,
+    registered: &CraftFolderRegistry,
+) -> Option<&'static str> {
     for (app, folder_name) in CRAFT_SUBFOLDERS {
         let folder = craft_root.join(folder_name);
         if is_inside(path, &folder) {
@@ -232,7 +260,9 @@ pub(crate) fn craft_app_for_file(path: &Path, craft_root: &Path, registered: &Cr
                 let depth = lexical_normalize(folder).components().count();
                 let better = match best_registered {
                     None => true,
-                    Some((best_depth, best_name)) => depth > best_depth || (depth == best_depth && name < best_name),
+                    Some((best_depth, best_name)) => {
+                        depth > best_depth || (depth == best_depth && name < best_name)
+                    }
                 };
                 if better {
                     best_registered = Some((depth, name));
@@ -243,8 +273,13 @@ pub(crate) fn craft_app_for_file(path: &Path, craft_root: &Path, registered: &Cr
     if let Some((_, name)) = best_registered {
         return Some(name);
     }
-    let ext = path.extension().and_then(|value| value.to_str()).map(str::to_ascii_lowercase)?;
-    CRAFT_APP_NAMES.into_iter().find(|name| craft_extensions(name).contains(&ext.as_str()))
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)?;
+    CRAFT_APP_NAMES
+        .into_iter()
+        .find(|name| craft_extensions(name).contains(&ext.as_str()))
 }
 
 /// Реальный найденный файл Craft Projects (только с диска, без демо-данных).
@@ -267,7 +302,10 @@ fn should_skip_folder_name(name: &str) -> bool {
 /// Сканирует ТОЛЬКО существующие папки: 4 подпапки `craft_root` и явно зарегистрированные пользователем пути.
 /// Никогда не обходит весь домашний каталог, `projects` Hub, `media` Hub или данные OBS.
 /// Несуществующие папки просто пропускаются (не создаются).
-pub(crate) fn scan_craft_files(craft_root: &Path, registered: &CraftFolderRegistry) -> Vec<CraftFileItem> {
+pub(crate) fn scan_craft_files(
+    craft_root: &Path,
+    registered: &CraftFolderRegistry,
+) -> Vec<CraftFileItem> {
     let mut items = Vec::new();
     let mut seen_paths = HashSet::new();
     let mut visits = 0usize;
@@ -276,17 +314,37 @@ pub(crate) fn scan_craft_files(craft_root: &Path, registered: &CraftFolderRegist
             continue;
         }
         // Корень подпапки используется как путь для правила 1.
-        collect_craft_files_in_root(&folder, craft_root, registered, 0, &mut visits, &mut items, &mut seen_paths);
+        collect_craft_files_in_root(
+            &folder,
+            craft_root,
+            registered,
+            0,
+            &mut visits,
+            &mut items,
+            &mut seen_paths,
+        );
     }
     for app in CRAFT_APP_NAMES {
         for reg_dir in registered.list_for(app) {
             if !reg_dir.is_dir() {
                 continue;
             }
-            collect_craft_files_in_root(reg_dir, craft_root, registered, 0, &mut visits, &mut items, &mut seen_paths);
+            collect_craft_files_in_root(
+                reg_dir,
+                craft_root,
+                registered,
+                0,
+                &mut visits,
+                &mut items,
+                &mut seen_paths,
+            );
         }
     }
-    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.path.cmp(&b.path)));
+    items.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     items.truncate(MAX_CRAFT_ITEMS);
     items
 }
@@ -300,10 +358,16 @@ fn collect_craft_files_in_root(
     out: &mut Vec<CraftFileItem>,
     seen_paths: &mut HashSet<PathBuf>,
 ) {
-    if depth > 3 || *visited > MAX_CRAFT_VISITS || out.len() >= MAX_CRAFT_ITEMS || !scan_root.is_dir() {
+    if depth > 3
+        || *visited > MAX_CRAFT_VISITS
+        || out.len() >= MAX_CRAFT_ITEMS
+        || !scan_root.is_dir()
+    {
         return;
     }
-    let Ok(entries) = fs::read_dir(scan_root) else { return; };
+    let Ok(entries) = fs::read_dir(scan_root) else {
+        return;
+    };
     let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     entries.sort();
     for path in entries {
@@ -311,16 +375,29 @@ fn collect_craft_files_in_root(
             break;
         }
         *visited += 1;
-        let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("");
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
         if should_skip_folder_name(name) {
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            collect_craft_files_in_root(&path, craft_root, registered, depth + 1, visited, out, seen_paths);
+            collect_craft_files_in_root(
+                &path,
+                craft_root,
+                registered,
+                depth + 1,
+                visited,
+                out,
+                seen_paths,
+            );
         } else if meta.is_file() {
             if let Some(app_name) = craft_app_for_file(&path, craft_root, registered) {
                 if seen_paths.insert(path.clone()) {
@@ -340,10 +417,12 @@ fn collect_craft_files_in_root(
 /// Явное действие пользователя по кнопке: создаёт корень `craft_root` и 4 подпапки с точными именами
 /// (и ничего кроме них). Идемпотентно: уже существующие папки не удаляет и не перезаписывает.
 pub(crate) fn create_craft_folders(craft_root: &Path) -> Result<Vec<PathBuf>, String> {
-    fs::create_dir_all(craft_root).map_err(|e| format!("Не удалось создать папку {}: {e}", craft_root.display()))?;
+    fs::create_dir_all(craft_root)
+        .map_err(|e| format!("Не удалось создать папку {}: {e}", craft_root.display()))?;
     let mut created = Vec::new();
     for (_, folder) in craft_subfolders(craft_root) {
-        fs::create_dir_all(&folder).map_err(|e| format!("Не удалось создать папку {}: {e}", folder.display()))?;
+        fs::create_dir_all(&folder)
+            .map_err(|e| format!("Не удалось создать папку {}: {e}", folder.display()))?;
         created.push(folder);
     }
     Ok(created)
@@ -391,10 +470,19 @@ mod tests {
 
         let sub = craft_subfolders(&main_root);
         assert_eq!(sub.len(), 4);
-        assert_eq!(sub[0], ("WordCraft".to_string(), main_root.join("WordCraft")));
+        assert_eq!(
+            sub[0],
+            ("WordCraft".to_string(), main_root.join("WordCraft"))
+        );
         assert_eq!(sub[1], ("PdfCraft".to_string(), main_root.join("PdfCraft")));
-        assert_eq!(sub[2], ("GridCraft".to_string(), main_root.join("GridCraft")));
-        assert_eq!(sub[3], ("DeckCraft".to_string(), main_root.join("DeckCraft")));
+        assert_eq!(
+            sub[2],
+            ("GridCraft".to_string(), main_root.join("GridCraft"))
+        );
+        assert_eq!(
+            sub[3],
+            ("DeckCraft".to_string(), main_root.join("DeckCraft"))
+        );
         assert!(!main_root.exists(), "вычисление подпапок не создаёт их");
         fs::remove_dir_all(&base).unwrap();
     }
@@ -403,12 +491,24 @@ mod tests {
     fn extensions_match_verified_upstream_lists_and_never_invent_formats() {
         assert_eq!(craft_extensions("WordCraft"), WORDCRAFT_EXTS);
         assert_eq!(WORDCRAFT_EXTS.len(), 19);
-        assert!(!WORDCRAFT_EXTS.contains(&"csv"), "csv — таблица GridCraft, не документ WordCraft из Open");
-        assert!(!WORDCRAFT_EXTS.contains(&"pdf"), "pdf принадлежит PdfCraft по типу файла");
+        assert!(
+            !WORDCRAFT_EXTS.contains(&"csv"),
+            "csv — таблица GridCraft, не документ WordCraft из Open"
+        );
+        assert!(
+            !WORDCRAFT_EXTS.contains(&"pdf"),
+            "pdf принадлежит PdfCraft по типу файла"
+        );
         assert!(!WORDCRAFT_EXTS.contains(&"wordcraft"));
         assert_eq!(craft_extensions("PdfCraft"), &["pdf"]);
-        assert_eq!(craft_extensions("GridCraft"), &["xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"]);
-        assert_eq!(craft_extensions("DeckCraft"), &["deckcraft", "pptx", "potx", "ppsx", "ppt", "pot", "pps"]);
+        assert_eq!(
+            craft_extensions("GridCraft"),
+            &["xlsx", "xlsm", "xlsb", "ods", "csv", "tsv"]
+        );
+        assert_eq!(
+            craft_extensions("DeckCraft"),
+            &["deckcraft", "pptx", "potx", "ppsx", "ppt", "pot", "pps"]
+        );
         assert!(!craft_format_summary("PdfCraft").is_empty());
         assert!(craft_format_summary("PdfCraft").contains("PDF-документы"));
         assert!(!craft_format_summary("PdfCraft").contains("проектный формат"));
@@ -416,7 +516,10 @@ mod tests {
             for b in CRAFT_APP_NAMES {
                 if a != b {
                     for ext in craft_extensions(a) {
-                        assert!(!craft_extensions(b).contains(ext), "расширение {ext} общее для {a} и {b}");
+                        assert!(
+                            !craft_extensions(b).contains(ext),
+                            "расширение {ext} общее для {a} и {b}"
+                        );
                     }
                 }
             }
@@ -435,28 +538,86 @@ mod tests {
 
         // 1. Своя подпапка — важнее расширения и не зависит от имени.
         let own = craft_root.join("WordCraft/таблица.csv");
-        assert_eq!(craft_app_for_file(&own, &craft_root, &reg), Some("WordCraft"));
+        assert_eq!(
+            craft_app_for_file(&own, &craft_root, &reg),
+            Some("WordCraft")
+        );
         let own_ext = craft_root.join("GridCraft/без_расширения_файл");
-        assert_eq!(craft_app_for_file(&own_ext, &craft_root, &reg), Some("GridCraft"));
+        assert_eq!(
+            craft_app_for_file(&own_ext, &craft_root, &reg),
+            Some("GridCraft")
+        );
 
         // Сам корень и сама папка подпапки — это папки, а не файлы документов.
-        assert_eq!(craft_app_for_file(&craft_root.join("WordCraft"), &craft_root, &reg), None);
+        assert_eq!(
+            craft_app_for_file(&craft_root.join("WordCraft"), &craft_root, &reg),
+            None
+        );
 
         // 2. Зарегистрированная папка работает, при вложенности побеждает самая вложенная папка.
-        assert_eq!(craft_app_for_file(&custom_word.join("письмо.docx"), &craft_root, &reg), Some("WordCraft"));
-        assert_eq!(craft_app_for_file(&custom_word.join("без_типа"), &craft_root, &reg), Some("WordCraft"));
-        assert_eq!(craft_app_for_file(&nested_grid.join("данные.csv"), &craft_root, &reg), Some("GridCraft"));
-        assert_eq!(craft_app_for_file(&nested_grid.join("данные.docx"), &craft_root, &reg), Some("GridCraft"), "вложенная папка GridCraft важнее внешней папки WordCraft");
+        assert_eq!(
+            craft_app_for_file(&custom_word.join("письмо.docx"), &craft_root, &reg),
+            Some("WordCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&custom_word.join("без_типа"), &craft_root, &reg),
+            Some("WordCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&nested_grid.join("данные.csv"), &craft_root, &reg),
+            Some("GridCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&nested_grid.join("данные.docx"), &craft_root, &reg),
+            Some("GridCraft"),
+            "вложенная папка GridCraft важнее внешней папки WordCraft"
+        );
 
         // 3. Вне папок — только расширение, никаких подстрок в имени!
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/word-черновик.csv"), &craft_root, &reg), Some("GridCraft"), "word-...csv — таблица csv, не WordCraft");
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/grid-статья.odt"), &craft_root, &reg), Some("WordCraft"), "grid-...odt — документ odt WordCraft");
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/pdf-презентация.pdf"), &craft_root, &reg), Some("PdfCraft"));
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/deck-таблица.PPTX"), &craft_root, &reg), Some("DeckCraft"));
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/слайды.deckcraft"), &craft_root, &reg), Some("DeckCraft"));
-        assert_eq!(craft_app_for_file(&craft_root.join("Отчёт.DOCX"), &craft_root, &reg), Some("WordCraft"), "файл прямо в корне craft_root ассоциируется по расширению");
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/wordcraft-без-расширения"), &craft_root, &reg), None, "слово wordcraft в имени не является доказательством формата");
-        assert_eq!(craft_app_for_file(&base.join("elsewhere/video.mp4"), &craft_root, &reg), None);
+        assert_eq!(
+            craft_app_for_file(&base.join("elsewhere/word-черновик.csv"), &craft_root, &reg),
+            Some("GridCraft"),
+            "word-...csv — таблица csv, не WordCraft"
+        );
+        assert_eq!(
+            craft_app_for_file(&base.join("elsewhere/grid-статья.odt"), &craft_root, &reg),
+            Some("WordCraft"),
+            "grid-...odt — документ odt WordCraft"
+        );
+        assert_eq!(
+            craft_app_for_file(
+                &base.join("elsewhere/pdf-презентация.pdf"),
+                &craft_root,
+                &reg
+            ),
+            Some("PdfCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&base.join("elsewhere/deck-таблица.PPTX"), &craft_root, &reg),
+            Some("DeckCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&base.join("elsewhere/слайды.deckcraft"), &craft_root, &reg),
+            Some("DeckCraft")
+        );
+        assert_eq!(
+            craft_app_for_file(&craft_root.join("Отчёт.DOCX"), &craft_root, &reg),
+            Some("WordCraft"),
+            "файл прямо в корне craft_root ассоциируется по расширению"
+        );
+        assert_eq!(
+            craft_app_for_file(
+                &base.join("elsewhere/wordcraft-без-расширения"),
+                &craft_root,
+                &reg
+            ),
+            None,
+            "слово wordcraft в имени не является доказательством формата"
+        );
+        assert_eq!(
+            craft_app_for_file(&base.join("elsewhere/video.mp4"), &craft_root, &reg),
+            None
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -468,27 +629,58 @@ mod tests {
         let craft_root = base.join("Craft Projects");
 
         let mut reg = CraftFolderRegistry::default();
-        assert!(reg.register("WordCraft", Path::new("relative/path")).is_err(), "относительный путь отклоняется");
-        assert!(reg.register("WordCraft", Path::new("")).is_err(), "пустой путь отклоняется");
-        assert!(reg.register("VLC", &user_dir).is_err(), "не-Craft программа отклоняется");
+        assert!(
+            reg.register("WordCraft", Path::new("relative/path"))
+                .is_err(),
+            "относительный путь отклоняется"
+        );
+        assert!(
+            reg.register("WordCraft", Path::new("")).is_err(),
+            "пустой путь отклоняется"
+        );
+        assert!(
+            reg.register("VLC", &user_dir).is_err(),
+            "не-Craft программа отклоняется"
+        );
         assert!(reg.register("OBS Studio", &user_dir).is_err());
         let dotdot = base.join("unused-segment/../escaped-folder");
-        assert!(reg.register("WordCraft", &dotdot).is_err(), "сегмент .. отклоняется до нормализации и не подменяется соседней папкой");
+        assert!(
+            reg.register("WordCraft", &dotdot).is_err(),
+            "сегмент .. отклоняется до нормализации и не подменяется соседней папкой"
+        );
         let dot_segment = base.join("unused-segment/./also-skipped");
-        assert!(reg.register("GridCraft", &dot_segment).is_err(), "сегмент . тоже отклоняется — путь регистрируется строго как указан");
-        assert!(!base.join("escaped-folder").exists(), "путь с .. не создаёт ни саму папку, ни соседнюю цель");
-        assert!(!base.join("unused-segment").exists(), "родительский сегмент из отклонённого пути не создаётся");
+        assert!(
+            reg.register("GridCraft", &dot_segment).is_err(),
+            "сегмент . тоже отклоняется — путь регистрируется строго как указан"
+        );
+        assert!(
+            !base.join("escaped-folder").exists(),
+            "путь с .. не создаёт ни саму папку, ни соседнюю цель"
+        );
+        assert!(
+            !base.join("unused-segment").exists(),
+            "родительский сегмент из отклонённого пути не создаётся"
+        );
 
         // Путь ещё не существует на диске — регистрация пути разрешена, но папка НЕ создаётся!
         let saved_path = reg.register("PdfCraft", &user_dir).unwrap();
         assert_eq!(saved_path, user_dir);
-        assert!(!user_dir.exists(), "регистрация пути НЕ должна создавать папку пользователя");
-        assert!(!craft_root.exists(), "регистрация НЕ должна создавать Craft Projects");
+        assert!(
+            !user_dir.exists(),
+            "регистрация пути НЕ должна создавать папку пользователя"
+        );
+        assert!(
+            !craft_root.exists(),
+            "регистрация НЕ должна создавать Craft Projects"
+        );
 
         reg.save(&registry_file).unwrap();
-        assert!(registry_file.is_file(), "создан только JSON-файл в каталоге конфигурации Hub");
+        assert!(
+            registry_file.is_file(),
+            "создан только JSON-файл в каталоге конфигурации Hub"
+        );
         assert!(registry_file.starts_with(base.join("Config")));
-        let loaded = CraftFolderRegistry::load(&registry_file);
+        let mut loaded = CraftFolderRegistry::load(&registry_file);
         assert_eq!(loaded.list_for("PdfCraft"), &[user_dir.clone()]);
         assert_eq!(loaded.list_for("WordCraft"), &[] as &[PathBuf]);
 
@@ -508,12 +700,21 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].app_name, "PdfCraft");
         assert_eq!(files[0].path, user_dir.join("инструкция.pdf"));
-        assert!(user_dir.join("инструкция.pdf").is_file(), "файл остался на месте");
+        assert!(
+            user_dir.join("инструкция.pdf").is_file(),
+            "файл остался на месте"
+        );
 
         assert!(loaded.unregister("PdfCraft", &user_dir));
         assert!(!loaded.unregister("PdfCraft", &user_dir));
-        assert!(user_dir.exists(), "удаление записи регистрации не удаляет папку с диска");
-        assert!(user_dir.join("инструкция.pdf").is_file(), "удаление регистрации не удаляет файлы");
+        assert!(
+            user_dir.exists(),
+            "удаление записи регистрации не удаляет папку с диска"
+        );
+        assert!(
+            user_dir.join("инструкция.pdf").is_file(),
+            "удаление регистрации не удаляет файлы"
+        );
 
         // Явное создание — только по отдельной функции create_craft_folders.
         let created = create_craft_folders(&craft_root).unwrap();
@@ -528,7 +729,10 @@ mod tests {
     fn obs_candidates_are_isolated_from_craft_and_workspace_roots() {
         let home = Path::new("/tmp/home-example");
         let obs = obs_data_candidates(home);
-        let craft_root = craft_projects_root(Some(Path::new("/tmp/home-example/Documents")), Path::new("/tmp/home-example/.local/share"));
+        let craft_root = craft_projects_root(
+            Some(Path::new("/tmp/home-example/Documents")),
+            Path::new("/tmp/home-example/.local/share"),
+        );
         for path in &obs {
             assert!(path.to_string_lossy().contains("obs-studio"));
             assert!(!path.starts_with(&craft_root));

@@ -10,8 +10,6 @@ jobs:
   test-and-release:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
@@ -36,8 +34,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes pkg-config desktop-file-utils libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-      - name: Format Rust sources (temporary CI formatting pass)
-        run: cargo fmt --all
+      - name: Check Rust formatting
+        id: fmt
+        continue-on-error: true
+        shell: bash
+        run: cargo fmt --all -- --check
       - name: Run cargo check
         id: check
         continue-on-error: true
@@ -102,71 +103,10 @@ jobs:
           PY
           fi
           exit "$result"
-      - name: Publish temporary diagnostics to commit comments
-        if: always()
-        shell: bash
-        env:
-          GH_TOKEN_FOR_DIAG: ${{ secrets.GITHUB_TOKEN }}
-          COMMIT_SHA_FOR_DIAG: ${{ github.sha }}
-          REPO_FOR_DIAG: ${{ github.repository }}
-        run: |
-          python3 - <<'PYDIAG'
-          import base64, gzip, hashlib, json, os, time, urllib.request
-
-          token = os.environ["GH_TOKEN_FOR_DIAG"]
-          sha = os.environ["COMMIT_SHA_FOR_DIAG"]
-          repo = os.environ["REPO_FOR_DIAG"]
-          url = f"https://api.github.com/repos/{repo}/commits/{sha}/comments"
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Accept": "application/vnd.github+json",
-              "User-Agent": "nexora-ci-diag",
-              "Content-Type": "application/json",
-          }
-
-          def post_chunk(label, idx, total, body):
-              text = f"NXDIAG {label} {idx}/{total}\n{body}"
-              payload = json.dumps({"body": text}).encode("utf-8")
-              req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-              for attempt in range(3):
-                  try:
-                      with urllib.request.urlopen(req, timeout=60) as resp:
-                          print(f"posted {label} {idx}/{total}: HTTP {resp.status}", flush=True)
-                          break
-                  except Exception as exc:
-                      print(f"post failed {label} {idx}/{total}: {exc}", flush=True)
-                      time.sleep(4)
-              time.sleep(2)
-
-          def send_text(label, text, size=38000):
-              chunks = [text[i:i + size] for i in range(0, len(text), size)] or [""]
-              total = len(chunks)
-              for i, c in enumerate(chunks, 1):
-                  post_chunk(label, i, total, c)
-
-          def send_gz_b64(label, data):
-              raw_gz = gzip.compress(data.encode("utf-8"), compresslevel=9)
-              digest = hashlib.sha256(data.encode("utf-8")).hexdigest()
-              b64 = base64.b64encode(raw_gz).decode("ascii")
-              full = f"SHA256={digest}\n" + b64
-              send_text(label, full, size=38000)
-
-          send_gz_b64("SRC_MAIN_FMT", open("src/main.rs", "rb").read().decode("utf-8"))
-          send_gz_b64("SRC_CRAFT_FMT", open("src/craft_projects.rs", "rb").read().decode("utf-8"))
-          for label, fname in [("CHECK_LOG", "cargo-check.log"), ("TEST_LOG", "cargo-test.log"), ("RELEASE_LOG", "cargo-release.log")]:
-              path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), fname)
-              content = open(path, encoding="utf-8", errors="replace").read() if os.path.exists(path) else "<missing log>"
-              keep = []
-              for line in content.splitlines():
-                  s = line.lstrip()
-                  if s.startswith("Compiling ") or s.startswith("Checking ") and not s.startswith("Checking nexora"):
-                      continue
-                  keep.append(line)
-              send_text(label, "\n".join(keep))
-          PYDIAG
       - name: Summarize verification outcomes
         shell: bash
         env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
           CHECK_OUTCOME: ${{ steps.check.outcome }}
           TEST_OUTCOME: ${{ steps.test.outcome }}
           RELEASE_OUTCOME: ${{ steps.release.outcome }}
@@ -175,11 +115,22 @@ jobs:
           TEST_RESULT_LINE="${TEST_RESULT_LINE//%/%25}"
           TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\r'/%0D}"
           TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\n'/%0A}"
-          echo "::notice title=Verification outcomes::check=$CHECK_OUTCOME test=$TEST_OUTCOME release=$RELEASE_OUTCOME ($TEST_RESULT_LINE)"
+          SUMMARY_COUNTS="$(python3 - <<'PYCNT'
+          import re
+          text = open(__import__('os').environ['RUNNER_TEMP'] + '/cargo-test.log', encoding='utf-8', errors='replace').read()
+          p = sum(int(m.group(1)) for m in re.finditer(r'(?m)^test result:\s*ok\.\s*(\d+)\s+passed;', text))
+          f = sum(int(m.group(1)) for m in re.finditer(r'(?m)^test result:\s*\S+\.\s*\d+\s+passed;\s*(\d+)\s+failed;', text))
+          print(f"{p}:{f}")
+          PYCNT
+          )"
+          PASSED_SUM="${SUMMARY_COUNTS%%:*}"
+          FAILED_SUM="${SUMMARY_COUNTS##*:}"
+          echo "::notice title=Verification outcomes::fmt=$FMT_OUTCOME check=$CHECK_OUTCOME test=$TEST_OUTCOME release=$RELEASE_OUTCOME passed=$PASSED_SUM failed=$FAILED_SUM ($TEST_RESULT_LINE)"
           printf '%s\n' '| Command | Outcome |' '| --- | --- |' >> "$GITHUB_STEP_SUMMARY"
+          printf '| cargo fmt --all -- --check | %s |\n' "$FMT_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
           printf '| cargo check --all-targets | %s |\n' "$CHECK_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
           printf '| cargo test | %s |\n' "$TEST_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
           printf '| cargo build --release | %s |\n' "$RELEASE_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
-          if [[ "$CHECK_OUTCOME" != "success" || "$TEST_OUTCOME" != "success" || "$RELEASE_OUTCOME" != "success" ]]; then
+          if [[ "$FMT_OUTCOME" != "success" || "$CHECK_OUTCOME" != "success" || "$TEST_OUTCOME" != "success" || "$RELEASE_OUTCOME" != "success" ]]; then
             exit 1
           fi
