@@ -182,7 +182,16 @@ fn is_external_catalog_app(app: &AppEntry) -> bool {
 fn is_archived_catalog_app(app: &AppEntry) -> bool {
     matches!(
         app.name.as_str(),
-        "NexoraRec" | "NexoraPlay" | "NexoraFX" | "NexoraConvert" | "NexoraShot"
+        "NexoraRec"
+            | "NexoraFX"
+            | "NexoraPlay"
+            | "NexoraShot"
+            | "NexoraConvert"
+            | "Nexora Rec"
+            | "Nexora FX"
+            | "Nexora Play"
+            | "Nexora Shot"
+            | "Nexora Convert"
     )
 }
 
@@ -320,7 +329,7 @@ fn catalog_install_enabled(app: &AppEntry) -> bool {
     source_branch(app).is_some() && !app.binary.trim().is_empty()
 }
 fn catalog_launch_enabled(app: &AppEntry) -> bool {
-    catalog_availability(app) == CatalogAvailability::Available
+    !is_archived_catalog_app(app) && catalog_availability(app) == CatalogAvailability::Available
 }
 
 fn catalog_status_label(app: &AppEntry, _installed: bool) -> &'static str {
@@ -339,11 +348,11 @@ fn catalog_status_label(app: &AppEntry, _installed: bool) -> &'static str {
 
 fn archived_repo_target(name: &str) -> Option<&'static str> {
     match name {
-        "NexoraRec" => Some("NexoraAssets"),
-        "NexoraFX" => Some("NexoraAudio"),
-        "NexoraPlay" => Some("NexoraColor"),
-        "NexoraShot" => Some("NexoraVoice"),
-        "NexoraConvert" => Some("NexoraFonts"),
+        "NexoraRec" | "Nexora Rec" => Some("NexoraAssets"),
+        "NexoraFX" | "Nexora FX" => Some("NexoraAudio"),
+        "NexoraPlay" | "Nexora Play" => Some("NexoraColor"),
+        "NexoraShot" | "Nexora Shot" => Some("NexoraVoice"),
+        "NexoraConvert" | "Nexora Convert" => Some("NexoraFonts"),
         _ => None,
     }
 }
@@ -1184,7 +1193,7 @@ fn read_saved_apps_text(data: &str) -> Option<Vec<AppEntry>> {
     }
 }
 fn is_known_previous_binary(name: &str, value: &str) -> bool {
-    value.is_empty()
+    (name == "NexoraVoice" && value.is_empty())
         || matches!(
             (name, value),
             ("NexoraStudio", "nexora-studio")
@@ -1228,9 +1237,10 @@ fn migrate_saved_apps(apps: Vec<AppEntry>) -> Vec<AppEntry> {
     let mut result: Vec<AppEntry> = Vec::new();
     for mut app in apps {
         if is_archived_catalog_app(&app) {
-            // Legacy / archived records: name, repo, binary и исходные поля сохраняются без перезаписи.
-            // В обычную сетку 16 карточек и в Settings::default() не добавляются; установка/запуск закрыты в catalog_* и Job guards.
-            result.push(app);
+            // Legacy / archived records: name, repo и binary сохраняются без перезаписи и ровно в одной копии.
+            if !result.iter().any(|existing: &AppEntry| existing.name == app.name) {
+                result.push(app);
+            }
             continue;
         }
         if app.name == "OBS Studio" && app.repo == "pacman://obs-studio" {
@@ -2708,13 +2718,7 @@ fn verify_and_install_binary_file(
     expected_sha256: &str,
     target: &Path,
 ) -> Result<Vec<String>, String> {
-    let actual = sha256_file(downloaded)?;
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "SHA-256 загруженного файла ({}) не совпадает с проверенным; старая версия не изменена",
-            actual.chars().take(16).collect::<String>()
-        ));
-    }
+    verify_staged_release_file(downloaded, expected_sha256)?;
     install_executables_atomically(downloaded, &[target.to_path_buf()])
         .map_err(|error| format!("Не удалось атомарно установить проверенный бинарник: {error}"))
 }
@@ -3652,6 +3656,8 @@ fn desktop_exec(path: &Path) -> String {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 fn desktop_value(value: &str) -> String {
     value
@@ -3729,7 +3735,88 @@ fn is_executable_file(path: &Path) -> bool {
         true
     }
 }
+fn is_user_local_data_dir(data_home: &Path) -> bool {
+    if data_home.as_os_str().is_empty() || !data_home.is_absolute() {
+        return false;
+    }
+    let text = data_home.to_string_lossy();
+    !(text == "/usr"
+        || text.starts_with("/usr/")
+        || text == "/etc"
+        || text.starts_with("/etc/")
+        || text == "/var"
+        || text.starts_with("/var/")
+        || text.starts_with("/opt/"))
+}
+
+/// Чистые XDG-пути ярлыка Hub только в per-user папках: `applications/<stem>.desktop` и `icons/nexora-hub/<stem>.png` под
+/// `data_home` (когда он передан и является пользовательской папкой данных) либо под `home/.local/share`.
+/// Функция ничего не создаёт на диске.
+fn shortcut_locations_xdg(
+    home: &Path,
+    data_home: Option<&Path>,
+    app: &AppEntry,
+) -> (PathBuf, PathBuf) {
+    let stem = desktop_stem(app);
+    match data_home.filter(|dir| is_user_local_data_dir(dir)) {
+        Some(dir) => (
+            dir.join("applications").join(format!("{stem}.desktop")),
+            dir.join("icons/nexora-hub").join(format!("{stem}.png")),
+        ),
+        None => hub_shortcut_locations(home, app),
+    }
+}
+
+/// Путь `.desktop` управляемой программы в per-user папке (совпадает с `shortcut_locations_xdg(...).0`).
+fn shortcut_desktop_file_in(home: &Path, data_home: Option<&Path>, app: &AppEntry) -> PathBuf {
+    shortcut_locations_xdg(home, data_home, app).0
+}
+
+fn shortcut_icon_file_in(home: &Path, data_home: Option<&Path>, app: &AppEntry) -> PathBuf {
+    shortcut_locations_xdg(home, data_home, app).1
+}
+
+fn hub_desktop_owner_marker(app: &AppEntry) -> String {
+    format!("X-Nexora-Card={}", desktop_value(&app.name))
+}
+
+fn desktop_file_has_owner_marker(path: &Path, app: &AppEntry) -> bool {
+    let marker = hub_desktop_owner_marker(app);
+    fs::read_to_string(path)
+        .map(|text| text.lines().any(|line| line == marker))
+        .unwrap_or(false)
+}
+
+/// Боевая обёртка: пишет только после явного вызова (после успешной установки бинарника в Bin/
+/// или отдельного действия пользователя), в `$XDG_DATA_HOME/applications` или `~/.local/share/applications`.
 fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
+    let home =
+        dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю папку".to_string())?;
+    let data_home = dirs::data_home();
+    create_shortcut_with_home(app, paths, &home, data_home.as_deref())?;
+    refresh_desktop_cache(&home);
+    Ok(())
+}
+
+/// Чистая реализация ярлыка с явно переданными `home` и `data_home` (`XDG_DATA_HOME`).
+/// Не читает `dirs::*` и не запускает `kbuildsycoca`/`update-desktop-database`.
+///
+/// Гарантии:
+/// - только для проверенной доступной карточки, у которой реально установлен управляемый Hub бинарник
+///   в `Bin/` (обычный не-симлинк исполняемый файл; ярлык НИКОГДА не ссылается на `~/.local/bin`);
+/// - для Flatpak и системных пакетов ярлыки ставит сам пакет со своей иконкой — Hub дубли не создаёт;
+/// - ярлык ставится в `<data_home>/applications` (если передан `XDG_DATA_HOME`) или `~/.local/share/applications`;
+/// - иконка — СОБСТВЕННАЯ иконка приложения из `bundled_icon_bytes(app)` в `icons/nexora-hub/<stem>.png`,
+///   а НЕ логотип самого Hub (`HUB_ICON_PNG`);
+/// - идемпотентно (повторное создание даёт ровно один `.desktop` с тем же содержимым и именем);
+/// - НИКОГДА не перезаписывает чужой `.desktop` (симлинк, не-обычный файл или файл без точной строки
+///   `X-Nexora-Card=<app.name>`), при отказе не пишет и иконку и не оставляет временных файлов.
+fn create_shortcut_with_home(
+    app: &AppEntry,
+    paths: &AppPaths,
+    home: &Path,
+    data_home: Option<&Path>,
+) -> Result<(), String> {
     if is_archived_catalog_app(app) {
         return Err(
             "Ярлык из архивной записи в Hub не создаётся (запись сохранена только для истории)"
@@ -3737,73 +3824,79 @@ fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
         );
     }
     if is_external_catalog_app(app) {
-        return Err("Для Flatpak и системных пакетов ярлык и значок в меню создаёт их собственный пакет; Nexora не создаёт дубли".into());
+        return Err(
+            "Для Flatpak и системных пакетов ярлык и значок в меню создаёт их собственный пакет со своей иконкой; Nexora не создаёт дубли"
+                .into(),
+        );
     }
     if !is_safe_binary_name(&app.binary) {
         return Err("Имя исполняемого файла не задано или некорректно; ярлык не создан".into());
     }
-    if !catalog_launch_enabled(app) {
+    if catalog_availability(app) != CatalogAvailability::Available
+        || !catalog_launch_enabled(app)
+    {
         return Err("Ярлыки из Hub создаются только для проверенных доступных приложений".into());
-    }
-    let home =
-        dirs::home_dir().ok_or_else(|| "Не удалось определить домашнюю папку".to_string())?;
-    let (desktop_path, icon) = hub_shortcut_locations(&home, app);
-    for path in [&desktop_path, &icon] {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!("Не удалось создать папку {}: {error}", parent.display())
-            })?;
-        }
-        check_replaceable_regular_file(path)?;
-    }
-
-    if let Some(icon_bytes) = bundled_icon_bytes(app) {
-        image::load_from_memory(icon_bytes)
-            .map_err(|error| format!("Встроенный значок {} повреждён: {error}", app.name))?;
-        let staged_icon = unique_sibling_path(&icon, "icon")?;
-        if let Err(error) =
-            fs::write(&staged_icon, icon_bytes).and_then(|_| fs::rename(&staged_icon, &icon))
-        {
-            let _ = fs::remove_file(&staged_icon);
-            return Err(install_io_error("установить значок", &icon, &error));
-        }
-    } else {
-        return Err(format!(
-            "Для {} нет значка; ярлык без значка не создан",
-            app.name
-        ));
     }
 
     let executable = paths.binary(app);
-    if !is_executable_file(&executable) {
-        return Err(format!("Управляемый бинарник Hub в Bin/ не найден (ярлык не ссылается на внешние копии ~/.local/bin): {}", executable.display()));
+    if executable.parent() != Some(paths.bin.as_path()) || !is_managed_hub_binary(app, paths) {
+        return Err(format!(
+            "Управляемый исполняемый файл Hub в Bin/ отсутствует или недопустим ({}). Ярлык создаётся только после успешной установки версии Hub и никогда не ссылается на внешние копии в ~/.local/bin или /usr/bin.",
+            executable.display()
+        ));
     }
+
+    let icon_bytes = bundled_icon_bytes(app).ok_or_else(|| {
+        format!(
+            "Для приложения {} нет собственного проверенного значка; ярлык с чужим логотипом не создаётся",
+            app.name
+        )
+    })?;
+    image::load_from_memory(icon_bytes)
+        .map_err(|error| format!("Встроенный значок {} повреждён: {error}", app.name))?;
+
+    let desktop_path = shortcut_desktop_file_in(home, data_home, app);
+    let icon = shortcut_icon_file_in(home, data_home, app);
+    let data_root = match data_home.filter(|dir| is_user_local_data_dir(dir)) {
+        Some(dir) => dir.to_path_buf(),
+        None => home.join(".local/share"),
+    };
+    if desktop_path.parent() != Some(data_root.join("applications").as_path()) {
+        return Err("Путь ярлыка не находится в per-user папке applications".into());
+    }
+
+    // Все проверки ДО любой записи на диск.
+    check_replaceable_regular_file(&icon)?;
+    check_replaceable_regular_file(&desktop_path)?;
+    if fs::symlink_metadata(&desktop_path).is_ok()
+        && !desktop_file_has_owner_marker(&desktop_path, app)
+    {
+        return Err(format!(
+            "Ярлык {} уже существует, но не принадлежит Hub (нет метки {}). Чужой .desktop не перезаписывается.",
+            desktop_path.display(),
+            hub_desktop_owner_marker(app)
+        ));
+    }
+
+    for dir_target in [desktop_path.parent(), icon.parent()].into_iter().flatten() {
+        fs::create_dir_all(dir_target)
+            .map_err(|error| format!("Не удалось создать папку {}: {error}", dir_target.display()))?;
+    }
+
+    let staged_icon = unique_sibling_path(&icon, "icon")?;
+    if let Err(error) =
+        fs::write(&staged_icon, icon_bytes).and_then(|_| fs::rename(&staged_icon, &icon))
+    {
+        let _ = fs::remove_file(&staged_icon);
+        return Err(install_io_error("установить значок приложения", &icon, &error));
+    }
+
     let default_project = paths.project(app);
-    let craft_folder = if craft_projects::is_craft_app_name(&app.name) {
-        craft_projects::craft_folder_for(&app.name, &craft_projects::craft_projects_root_runtime())
-    } else {
-        None
-    };
-    // Рабочий каталог ярлыка — только уже существующая папка Craft (для Craft) либо существующая папка проектов (для не-Craft), иначе home.
-    // Папки здесь НЕ создаются, а в .desktop попадает Path= только на существующую папку (проверка внутри build_desktop_entry).
-    let project = if craft_projects::is_craft_app_name(&app.name) {
-        craft_folder
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| home.clone())
-    } else if default_project.is_dir() {
-        default_project
-    } else {
-        home.clone()
-    };
-    let desktop = build_desktop_entry(app, &executable, &icon, &project);
+    let desktop = build_desktop_entry(app, &executable, &icon, &default_project);
     let temporary = unique_sibling_path(&desktop_path, "desktop")?;
     if let Err(error) = fs::write(&temporary, &desktop) {
         let _ = fs::remove_file(&temporary);
-        return Err(install_io_error(
-            "записать временный ярлык",
-            &temporary,
-            &error,
-        ));
+        return Err(install_io_error("записать временный ярлык", &temporary, &error));
     }
     #[cfg(unix)]
     {
@@ -3813,26 +3906,10 @@ fn create_shortcut(app: &AppEntry, paths: &AppPaths) -> Result<(), String> {
             return Err(format!("Не удалось настроить права ярлыка: {error}"));
         }
     }
-    if Command::new("desktop-file-validate")
-        .arg(&temporary)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| !status.success())
-    {
-        let _ = fs::remove_file(&temporary);
-        return Err(
-            "desktop-file-validate отклонил созданный ярлык; прежний ярлык сохранён".into(),
-        );
-    }
     fs::rename(&temporary, &desktop_path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         format!("Не удалось установить ярлык в меню приложений: {error}")
     })?;
-
-    if let Some(home) = dirs::home_dir() {
-        refresh_desktop_cache(&home);
-    }
     Ok(())
 }
 fn refresh_desktop_cache(home: &Path) {
@@ -3862,47 +3939,78 @@ fn remove_shortcut(app: &AppEntry) -> Result<(), String> {
     Ok(())
 }
 fn remove_shortcut_in(app: &AppEntry, home: &Path) -> Result<(), String> {
-    let (desktop_path, icon_path) = hub_shortcut_locations(home, app);
-    let marker = format!("X-Nexora-Card={}", desktop_value(&app.name));
-    match fs::symlink_metadata(&desktop_path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            let owned = fs::read_to_string(&desktop_path)
-                .map(|text| text.lines().any(|line| line == marker))
-                .unwrap_or(false);
-            if owned {
-                fs::remove_file(&desktop_path).map_err(|error| {
+    remove_shortcut_in_xdg(app, home, None)
+}
+
+/// Чистое удаление ярлыка Hub с явным XDG `data_home`: `.desktop` удаляется ТОЛЬКО как обычный файл (не симлинк)
+/// с точной строкой метки `X-Nexora-Card=<имя карточки>`; чужие и симлинковые `.desktop` (например `kadrix-studio.desktop`)
+/// не трогаются. Правила для иконки Hub — те же, что и в `remove_shortcut_in`.
+fn remove_shortcut_in_xdg(
+    app: &AppEntry,
+    home: &Path,
+    data_home: Option<&Path>,
+) -> Result<(), String> {
+    remove_shortcut_with_data_home_in(app, home, data_home)
+}
+
+/// Удаляет ТОЛЬКО ярлыки Hub: `.desktop` удаляется только если это обычный не-симлинк файл
+/// с точной строкой-меткой владельца `X-Nexora-Card=<app.name>`. Чужие `.desktop` и файлы
+/// пакетов (`kadrix-studio.desktop` и т.п.) никогда не удаляются.
+fn remove_shortcut_with_data_home_in(
+    app: &AppEntry,
+    home: &Path,
+    data_home: Option<&Path>,
+) -> Result<(), String> {
+    let mut desktop_candidates = vec![hub_shortcut_locations(home, app).0];
+    let xdg_desktop = shortcut_desktop_file_in(home, data_home, app);
+    if !desktop_candidates.contains(&xdg_desktop) {
+        desktop_candidates.push(xdg_desktop);
+    }
+    for desktop_path in desktop_candidates {
+        match fs::symlink_metadata(&desktop_path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                if desktop_file_has_owner_marker(&desktop_path, app) {
+                    fs::remove_file(&desktop_path).map_err(|error| {
+                        format!(
+                            "Не удалось удалить ярлык Nexora {}: {error}",
+                            desktop_path.display()
+                        )
+                    })?;
+                }
+            }
+            Ok(_) => {} // Never remove someone else's or symlinked .desktop file.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Не удалось проверить {}: {error}",
+                    desktop_path.display()
+                ))
+            }
+        }
+    }
+    let mut icon_candidates = vec![hub_shortcut_locations(home, app).1];
+    let xdg_icon = shortcut_icon_file_in(home, data_home, app);
+    if !icon_candidates.contains(&xdg_icon) {
+        icon_candidates.push(xdg_icon);
+    }
+    for icon_path in icon_candidates {
+        match fs::symlink_metadata(&icon_path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                fs::remove_file(&icon_path).map_err(|error| {
                     format!(
-                        "Не удалось удалить ярлык Nexora {}: {error}",
-                        desktop_path.display()
+                        "Не удалось удалить значок Nexora {}: {error}",
+                        icon_path.display()
                     )
                 })?;
             }
-        }
-        Ok(_) => {} // Never remove someone else's or symlinked .desktop file.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "Не удалось проверить {}: {error}",
-                desktop_path.display()
-            ))
-        }
-    }
-    match fs::symlink_metadata(&icon_path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            fs::remove_file(&icon_path).map_err(|error| {
-                format!(
-                    "Не удалось удалить значок Nexora {}: {error}",
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "Не удалось проверить {}: {error}",
                     icon_path.display()
-                )
-            })?;
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "Не удалось проверить {}: {error}",
-                icon_path.display()
-            ))
+                ))
+            }
         }
     }
     Ok(())
@@ -4426,20 +4534,41 @@ fn source_build_requirements(app: &AppEntry) -> &'static str {
         _ => "rust/cargo, base-devel, pkgconf и системные библиотеки из документации программы",
     }
 }
+fn source_git_repo(app: &AppEntry) -> Option<&'static str> {
+    match app.name.as_str() {
+        "NexoraStudio" => Some(STUDIO_REPO),
+        "NexoraVoice" => Some(VOICE_REPO),
+        _ => None,
+    }
+}
+
 fn sync_source_checkout(
     app: &AppEntry,
     paths: &AppPaths,
     cancel: &CancelSignal<'_>,
     events: &Sender<Event>,
 ) -> Result<(String, String), String> {
+    // Только канонический репозиторий и одобренная стабильная ветка (main) из закреплённого каталога.
+    // Никаких произвольных `app.repo`, dev/PR/preview веток и поиска `.git` по диску.
+    if is_archived_catalog_app(app) || catalog_availability(app) != CatalogAvailability::Available {
+        return Err(catalog_block_reason(app));
+    }
+    let pinned = pinned_branch(app).ok_or_else(|| {
+        format!(
+            "Для карточки {} нет одобренной закреплённой ветки (pinned_branch); синхронизация произвольной ветки/URL запрещена",
+            app.name
+        )
+    })?;
+    let expected_repo = source_git_repo(app).ok_or_else(|| {
+        format!(
+            "Для карточки {} не задан проверенный канонический Git-репозиторий",
+            app.name
+        )
+    })?;
+    if !same_source_repo(&app.repo, expected_repo) || source_package_name(app).is_none() {
+        return Err("Источник карточки или имя бинарника не совпадают с проверенным каталогом".into());
+    }
     let source = paths.app(app);
-    let expected_repo = if app.name == "NexoraVoice" {
-        VOICE_REPO
-    } else if app.name == "NexoraStudio" {
-        STUDIO_REPO
-    } else {
-        app.repo.as_str()
-    };
     if source.join(".git").exists() {
         let origin = run_cmd("git", &["remote", "get-url", "origin"], Some(&source))
             .map_err(|e| format!("Не удалось проверить origin в {}: {e}", source.display()))?;
@@ -4451,7 +4580,7 @@ fn sync_source_checkout(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Не удалось создать папку {}: {e}", parent.display()))?;
         }
-        let branch = pinned_branch(app);
+        let branch = Some(pinned);
         let _ = events.send(Event::Progress(
             app.name.clone(),
             0.06,
@@ -4475,7 +4604,7 @@ fn sync_source_checkout(
     } else {
         return Err(format!("Папка {} существует, но это не Git-репозиторий. Hub не удаляет и не перезаписывает её автоматически — переименуйте папку вручную и повторите", source.display()));
     }
-    let branch_opt = pinned_branch(app);
+    let branch_opt = Some(pinned);
     checkout_latest_cargo_branch(&source, cancel, true, branch_opt).map_err(|error| {
         format!(
             "Проверка/переход на ветку {} не выполнен: {error}",
@@ -4736,6 +4865,10 @@ fn run_catalog_source_install(
     events: &Sender<Event>,
     cancel: &CancelSignal<'_>,
 ) {
+    if let Err(reason) = ensure_verified_install_source(app) {
+        let _ = events.send(Event::Finished(app.name.clone(), false, reason));
+        return;
+    }
     if system_package(app).is_some() {
         let _ = events.send(Event::Finished(app.name.clone(), false, "Для системного пакета Nexora сначала показывает состав изменений и получает ваше подтверждение через окно плана пакета".into()));
     } else if flatpak_ref(app).is_some() || app.repo.starts_with("flatpak://") {
@@ -4812,6 +4945,1888 @@ fn run_catalog_source_install(
 
 /// Чистая проверка блокировок операций над карточками в worker (не зависит от UI, `std::env` и состояния окон).
 /// Вызывается из `process_job` до запуска любой ветки `match job` и напрямую проверяется unit-тестами.
+// ============================================================================
+// Smart, trustworthy source selection: чистая модель источников и выбора плана.
+// Никакого поиска `.git` по произвольным папкам диска, никакого угадывания источника,
+// никакого выбора только по дате/timestamp, никакого отката (downgrade), никакого fallback
+// на непроверенный источник, preview, prerelease или сломанную сборку.
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SourceChannel {
+    #[default]
+    Stable,
+    Preview,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CandidateKind {
+    GitBranch,
+    GitTagRelease,
+    #[default]
+    BinaryReleaseFile,
+    FlatpakReleaseFile,
+    FlatpakFlathub,
+    SystemPackage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CommitAncestry {
+    #[default]
+    NonGit,
+    Unknown,
+    SameCommit,
+    Descendant,
+    Ancestor,
+    Unrelated,
+    Diverged,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SourcePlanAction {
+    #[default]
+    Install,
+    HubManagedInstall,
+    Update,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceConflictKind {
+    AvailabilityBlocked,
+    UntrustedSource,
+    PreviewNotAllowed,
+    DowngradeRejected,
+    NotNewer,
+    UnrelatedHistory,
+    Ambiguous,
+    Unverifiable,
+    NoSourceConfigured,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceSelectionError {
+    kind: SourceConflictKind,
+    explanation: String,
+}
+
+impl std::fmt::Display for SourceSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.explanation)
+    }
+}
+
+fn source_fail(kind: SourceConflictKind, explanation: impl Into<String>) -> SourceSelectionError {
+    SourceSelectionError {
+        kind,
+        explanation: explanation.into(),
+    }
+}
+
+/// Проверенная политика источников карточки: только явно перечисленные канонические URL репозиториев,
+/// одобренные стабильные ветки, закреплённые пары `(URL, SHA-256)` файлов релизов, проверенные Flatpak ID /
+/// системные пакеты и ожидаемое имя бинарника. `preview_branches` в каталоге пуст -> preview не сконфигурирован.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourcePolicy {
+    repos: Vec<String>,
+    stable_branches: Vec<String>,
+    preview_branches: Vec<String>,
+    release_files: Vec<(String, String)>,
+    flatpak_ids: Vec<String>,
+    system_packages: Vec<String>,
+    expected_binary: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourceCandidate {
+    source_label: String,
+    kind: CandidateKind,
+    channel: SourceChannel,
+    repo_url: String,
+    download_url: String,
+    flatpak_id: Option<String>,
+    package_name: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
+    version: Option<String>,
+    commit_sha: Option<String>,
+    /// Только для показа пользователю; никогда не участвует в ранжировании!
+    date_text: Option<String>,
+    date_kind: String,
+    sha256: Option<String>,
+    ancestry: CommitAncestry,
+    binary_name: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourcePlan {
+    app_name: String,
+    source_label: String,
+    kind: CandidateKind,
+    channel: SourceChannel,
+    repo_url: String,
+    download_url: String,
+    flatpak_id: Option<String>,
+    package_name: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
+    version: Option<String>,
+    commit_sha: Option<String>,
+    date_text: Option<String>,
+    date_kind: String,
+    sha256: Option<String>,
+    binary_name: String,
+    target: String,
+    action: SourcePlanAction,
+    reason: String,
+    requires_explicit_user_install: bool,
+}
+
+impl SourcePlan {
+    fn to_candidate(&self) -> SourceCandidate {
+        SourceCandidate {
+            source_label: self.source_label.clone(),
+            kind: self.kind,
+            channel: self.channel,
+            repo_url: self.repo_url.clone(),
+            download_url: self.download_url.clone(),
+            flatpak_id: self.flatpak_id.clone(),
+            package_name: self.package_name.clone(),
+            branch: self.branch.clone(),
+            tag: self.tag.clone(),
+            version: self.version.clone(),
+            commit_sha: self.commit_sha.clone(),
+            date_text: self.date_text.clone(),
+            date_kind: self.date_kind.clone(),
+            sha256: self.sha256.clone(),
+            ancestry: CommitAncestry::NonGit,
+            binary_name: self.binary_name.clone(),
+        }
+    }
+
+    /// План можно исполнить кнопкой Install/Update только пока он совпадает с текущей проверенной карточкой
+    /// и политикой источников (URL, SHA-256, ветка/канал, бинарник, требование явного нажатия).
+    fn still_applicable_for_card(
+        &self,
+        app: &AppEntry,
+        policy: &SourcePolicy,
+        preview_opt_in: bool,
+    ) -> bool {
+        self.app_name == app.name
+            && self.requires_explicit_user_install
+            && !is_archived_catalog_app(app)
+            && catalog_install_enabled(app)
+            && self.binary_name == policy.expected_binary
+            && verify_candidate_trusted(policy, &self.to_candidate(), preview_opt_in).is_ok()
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InstalledBaseline {
+    origin: InstallOrigin,
+    /// Установлено и управляется проверенным источником (Hub Bin/ / Flatpak / системный пакет).
+    hub_managed: bool,
+    /// На диске найден исполняемый файл (включая внешний бинарник, который Hub НЕ ставил).
+    binary_found: bool,
+    binary_path: Option<PathBuf>,
+    external_path: Option<PathBuf>,
+    /// Ветка ТОЛЬКО для проверенного управляемого Git checkout; никогда не присваивается внешнему файлу
+    /// или бинарнику без подтверждённого управляемого Git checkout.
+    branch: Option<String>,
+    commit_sha: Option<String>,
+    version: Option<String>,
+    status_text: String,
+    hub_install_action_label: Option<String>,
+}
+
+fn default_source_policy(app: &AppEntry) -> SourcePolicy {
+    let canonical = canonical_catalog_entry(app);
+    let expected_binary = canonical
+        .as_ref()
+        .map(|c| c.binary.clone())
+        .unwrap_or_else(|| app.binary.clone());
+    let mut policy = SourcePolicy {
+        expected_binary,
+        ..Default::default()
+    };
+    if let Some(repo) = source_git_repo(app) {
+        policy.repos.push(repo.to_string());
+    }
+    if let Some(pinned) = pinned_branch(app) {
+        policy.stable_branches.push(pinned.to_string());
+    }
+    if let Some((url, sha)) = binary_release_download(app) {
+        policy.release_files.push((url.to_string(), sha.to_string()));
+    }
+    if let Some((url, sha)) = flatpak_download(app) {
+        policy.release_files.push((url.to_string(), sha.to_string()));
+    }
+    if let Some(id) = external_flatpak_id(app) {
+        policy.flatpak_ids.push(id.to_string());
+    }
+    if let Some(pkg) = system_package(app) {
+        policy.system_packages.push(pkg.to_string());
+    }
+    // Preview-канал не добавляется автоматически: по умолчанию пусто для всех карточек каталога.
+    policy.preview_branches.clear();
+    policy
+}
+
+fn is_valid_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_safe_ref_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.starts_with('/')
+        || value.ends_with('/')
+        || value.ends_with('.')
+        || value.ends_with(".lock")
+    {
+        return false;
+    }
+    if value.contains("..") || value.contains("//") || value.contains("@{") || value.contains(' ') {
+        return false;
+    }
+    value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+fn is_pr_branch_name(branch: &str) -> bool {
+    let low = branch.trim().to_ascii_lowercase();
+    low.starts_with("refs/pull/")
+        || low.starts_with("pull/")
+        || low.starts_with("pr-")
+        || low.starts_with("pr/")
+}
+
+fn is_nonstable_branch_name(branch: &str) -> bool {
+    if is_pr_branch_name(branch) {
+        return true;
+    }
+    let low = branch.trim().to_ascii_lowercase();
+    low.starts_with("arena/")
+        || low.starts_with("feature/")
+        || low.starts_with("features/")
+        || low.starts_with("dev/")
+        || low.starts_with("develop/")
+        || low == "dev"
+        || low == "develop"
+        || low == "development"
+        || low.starts_with("experimental")
+        || low.starts_with("nightly")
+        || low.starts_with("beta")
+        || low.starts_with("alpha")
+        || low.starts_with("preview")
+}
+
+fn extract_version_from_tag(tag: &str) -> Option<String> {
+    let t = tag.trim();
+    let t = t.strip_prefix("refs/tags/").unwrap_or(t);
+    let t = t
+        .strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t)
+        .trim();
+    if t.is_empty() || !t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let core_end = t.find(|c: char| c == '-' || c == '+').unwrap_or(t.len());
+    let core = &t[..core_end];
+    if core.is_empty()
+        || !core
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn is_prerelease_version(version: &str) -> bool {
+    let before_build = version.trim().split('+').next().unwrap_or("");
+    before_build
+        .split_once('-')
+        .map(|(_, pre)| !pre.is_empty())
+        .unwrap_or(false)
+}
+
+fn version_key(version: &str) -> (Vec<u64>, Option<Vec<String>>) {
+    let trimmed = version.trim().trim_start_matches(|c: char| c == 'v' || c == 'V' || c == '=');
+    let before_build = trimmed.split('+').next().unwrap_or("");
+    let (core, pre) = match before_build.split_once('-') {
+        Some((c, p)) => (
+            c,
+            if p.is_empty() {
+                None
+            } else {
+                Some(p.split('.').map(str::to_string).collect::<Vec<_>>())
+            },
+        ),
+        None => (before_build, None),
+    };
+    let nums = core
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect::<Vec<_>>();
+    (nums, pre)
+}
+
+fn compare_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let (nums_a, pre_a) = version_key(a);
+    let (nums_b, pre_b) = version_key(b);
+    let len = nums_a.len().max(nums_b.len());
+    for i in 0..len {
+        let ord = nums_a
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&nums_b.get(i).copied().unwrap_or(0));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    match (pre_a, pre_b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(a), Some(b)) => compare_prerelease(&a, &b),
+    }
+}
+
+fn clean_nonprerelease_version(value: &Option<String>) -> Option<String> {
+    value.as_ref().and_then(|v| {
+        let t = v.trim();
+        if t.is_empty() || is_prerelease_version(t) {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+fn tag_from_download_url(url: &str) -> Option<String> {
+    let marker = "/releases/download/";
+    let idx = url.find(marker)? + marker.len();
+    let rest = &url[idx..];
+    let seg = rest.split('/').next()?;
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return None;
+    }
+    Some(seg.to_string())
+}
+
+fn package_version_from_cargo_toml(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package {
+            if let Some((key, val)) = line.split_once('=') {
+                if key.trim() == "version" {
+                    let val = val.trim();
+                    if let Some(quoted) = val.strip_prefix('"') {
+                        let v = quoted.split('"').next().unwrap_or("").trim();
+                        if !v.is_empty()
+                            && v.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            && !is_prerelease_version(v)
+                        {
+                            return Some(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+
+
+fn availability_code(availability: CatalogAvailability) -> &'static str {
+    match availability {
+        CatalogAvailability::Available => "Available",
+        CatalogAvailability::InDevelopment => "InDevelopment",
+        CatalogAvailability::Planned => "Planned",
+        CatalogAvailability::BrokenUpstream => "BrokenUpstream",
+        CatalogAvailability::SourceUnverified => "SourceUnverified",
+        CatalogAvailability::UnsupportedArchitecture => "UnsupportedArchitecture",
+    }
+}
+
+fn ensure_verified_install_source(app: &AppEntry) -> Result<(), String> {
+    if is_archived_catalog_app(app) {
+        return Err(catalog_block_reason(app));
+    }
+    let availability = catalog_availability(app);
+    if availability != CatalogAvailability::Available || !catalog_install_enabled(app) {
+        let code = availability_code(availability);
+        let extra = match availability {
+            CatalogAvailability::SourceUnverified => {
+                "Источник не проверен (SourceUnverified): установка, fallback на чужой URL или клонирование этого repo запрещены. "
+            }
+            CatalogAvailability::BrokenUpstream => {
+                "Сборка ветки сломана (BrokenUpstream): установка и fallback на сломанную/непроверенную сборку запрещены, молчаливый откат коммита запрещён. "
+            }
+            _ => "",
+        };
+        return Err(format!(
+            "{extra}[{code}] {} Путь установки остановлен до исправления источника на проверенный каталог.",
+            catalog_block_reason(app)
+        ));
+    }
+    if source_branch(app).is_some() {
+        let repo = source_git_repo(app).ok_or_else(|| {
+            "Не найден канонический Git-репозиторий карточки; установка остановлена".to_string()
+        })?;
+        let branch = source_branch(app).unwrap_or("");
+        if !same_source_repo(&app.repo, repo)
+            || source_package_name(app).is_none()
+            || pinned_branch(app) != Some(branch)
+            || is_nonstable_branch_name(branch)
+            || app.binary.is_empty()
+        {
+            return Err(
+                "Git-источник карточки не прошёл проверку канонического URL/ветки/бинарника; установка отклонена"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_staged_release_file(staged: &Path, expected_sha256: &str) -> Result<String, String> {
+    if !is_valid_sha256_hex(expected_sha256) {
+        return Err(
+            "Ожидаемый SHA-256 задан в неверном формате (нужны ровно 64 hex-символа); замена отклонена".into(),
+        );
+    }
+    let meta = fs::symlink_metadata(staged)
+        .map_err(|e| format!("Не удалось проверить staging-файл {}: {e}", staged.display()))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("Staging-файл релиза должен быть обычным файлом (не символической ссылкой)".into());
+    }
+    let actual = sha256_file(staged)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "SHA-256 staging-файла ({}) не совпадает с проверенным ({}…); старая версия не изменена",
+            actual.chars().take(16).collect::<String>(),
+            expected_sha256.chars().take(16).collect::<String>()
+        ));
+    }
+    Ok(actual)
+}
+
+/// Только реальная связь коммитов в явно переданной локальной папке Git (локальные `git merge-base` /
+/// `git cat-file` БЕЗ сети и БЕЗ поиска других `.git` папок).
+#[allow(dead_code)]
+fn git_commit_relation(repo_dir: &Path, installed_sha: &str, candidate_sha: &str) -> CommitAncestry {
+    if !is_valid_commit_sha(installed_sha) || !is_valid_commit_sha(candidate_sha) {
+        return CommitAncestry::Unknown;
+    }
+    if installed_sha.eq_ignore_ascii_case(candidate_sha) {
+        return CommitAncestry::SameCommit;
+    }
+    let git_ok = |args: &[&str]| -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let candidate_obj = format!("{candidate_sha}^{{commit}}");
+    let installed_obj = format!("{installed_sha}^{{commit}}");
+    if !git_ok(&["cat-file", "-e", candidate_obj.as_str()])
+        || !git_ok(&["cat-file", "-e", installed_obj.as_str()])
+    {
+        return CommitAncestry::Unknown;
+    }
+    if git_ok(&["merge-base", "--is-ancestor", candidate_sha, installed_sha]) {
+        return CommitAncestry::Ancestor;
+    }
+    if git_ok(&["merge-base", "--is-ancestor", installed_sha, candidate_sha]) {
+        return CommitAncestry::Descendant;
+    }
+    let common_ancestor = run_cmd(
+        "git",
+        &["merge-base", installed_sha, candidate_sha],
+        Some(repo_dir),
+    )
+    .ok()
+    .map(|out| out.trim().len() == 40)
+    .unwrap_or(false);
+    if common_ancestor {
+        CommitAncestry::Diverged
+    } else {
+        CommitAncestry::Unrelated
+    }
+}
+
+/// Оценка установленного состояния по явным путям и снимку внешних копий (не читает `dirs::*`).
+/// Branch/commit назначаются ТОЛЬКО при управляемой копии Hub и подтверждённом локальном Git checkout
+/// (`verify_git_source_refs` проверяет origin, текущую ветку, upstream и Cargo.toml).
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+fn assess_installed_baseline(
+    app: &AppEntry,
+    paths: &AppPaths,
+    flatpak_ids: &HashSet<String>,
+    system_pkg_installed: bool,
+    local_bin_dir: &Path,
+    usr_bin_dir: &Path,
+    known_package_version: Option<String>,
+) -> InstalledBaseline {
+    let (origin, origin_path) = classify_install_origin(
+        app,
+        paths,
+        flatpak_ids,
+        system_pkg_installed,
+        local_bin_dir,
+        usr_bin_dir,
+    );
+    let externals = external_copy_candidates(app, local_bin_dir, usr_bin_dir);
+    let external_path = if origin == InstallOrigin::External {
+        origin_path.clone().or_else(|| externals.first().cloned())
+    } else {
+        externals.first().cloned()
+    };
+    let hub_managed = matches!(
+        origin,
+        InstallOrigin::HubManaged | InstallOrigin::Flatpak | InstallOrigin::SystemPackage
+    );
+    let binary_found = origin_path.is_some() || external_path.is_some() || hub_managed;
+    let binary_path = match origin {
+        InstallOrigin::HubManaged => Some(paths.binary(app)),
+        _ => origin_path.clone(),
+    };
+
+    let mut branch = None;
+    let mut commit_sha = None;
+    let mut version = known_package_version.filter(|v| !v.trim().is_empty());
+
+    if origin == InstallOrigin::HubManaged {
+        if let (Some(git_branch), Some(repo)) = (source_branch(app), source_git_repo(app)) {
+            let checkout = paths.app(app);
+            if verify_git_source_refs(&checkout, repo, git_branch).is_ok() {
+                if let Ok(head) = run_cmd("git", &["rev-parse", "HEAD"], Some(&checkout)) {
+                    let head = head.trim().to_string();
+                    if is_valid_commit_sha(&head) {
+                        branch = Some(git_branch.to_string());
+                        commit_sha = Some(head);
+                    }
+                }
+                if let Ok(cargo_text) = fs::read_to_string(checkout.join("Cargo.toml")) {
+                    if let Some(v) = package_version_from_cargo_toml(&cargo_text) {
+                        version = Some(v);
+                    }
+                }
+            }
+        }
+    }
+
+    let status_text = match origin {
+        InstallOrigin::External => format!(
+            "Найден внешний бинарник {} — он не ставился Hub и не управляется Hub. Источник, ветка и коммит этого файла Hub не подтверждает и не приписывает.",
+            binary_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(путь внешнего файла)".to_string())
+        ),
+        InstallOrigin::HubManaged => {
+            if let (Some(br), Some(sha)) = (&branch, &commit_sha) {
+                format!(
+                    "Управляемая Hub копия в {} (папка Bin/), подтверждённый Git checkout в {}: ветка {}, коммит {}.",
+                    paths.binary(app).display(),
+                    paths.app(app).display(),
+                    br,
+                    sha
+                )
+            } else {
+                format!(
+                    "Бинарник в {} управляется Hub, но подтверждённого управляемого Git checkout с веткой и коммитом нет — Hub не приписывает этому файлу branch/commit.",
+                    paths.binary(app).display()
+                )
+            }
+        }
+        InstallOrigin::Flatpak => {
+            "Управляется через проверенный Flatpak-пакет источника карточки (Flatpak ID из каталога)."
+                .to_string()
+        }
+        InstallOrigin::SystemPackage => {
+            "Управляется системным пакетным менеджером дистрибутива.".to_string()
+        }
+        InstallOrigin::None => {
+            "Ни управляемой версии Hub, ни подтверждённого пакета источника не обнаружено.".to_string()
+        }
+    };
+
+    let hub_install_action_label = if !is_archived_catalog_app(app)
+        && catalog_install_enabled(app)
+        && matches!(origin, InstallOrigin::External | InstallOrigin::None)
+    {
+        Some(if is_external_catalog_app(app) {
+            hub_install_version_label(app)
+        } else {
+            "Установить версию Hub…".to_string()
+        })
+    } else {
+        None
+    };
+
+    InstalledBaseline {
+        origin,
+        hub_managed,
+        binary_found,
+        binary_path,
+        external_path,
+        branch,
+        commit_sha,
+        version,
+        status_text,
+        hub_install_action_label,
+    }
+}
+
+fn repo_key(repo: &str) -> String {
+    let trimmed = repo.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn verify_candidate_trusted(
+    policy: &SourcePolicy,
+    cand: &SourceCandidate,
+    preview_opt_in: bool,
+) -> Result<(Option<String>, bool), SourceSelectionError> {
+    let untrusted = |reason: &str| {
+        source_fail(
+            SourceConflictKind::UntrustedSource,
+            format!("{}: {reason}", cand.source_label),
+        )
+    };
+    let check_repo = || -> Result<(), SourceSelectionError> {
+        if policy.repos.is_empty()
+            || !policy.repos.iter().any(|r| same_source_repo(r, &cand.repo_url))
+        {
+            return Err(untrusted(&format!(
+                "URL репозитория «{}» не совпадает ни с одним проверенным каноническим источником {:?} (форк, чужой сервер или похожий адрес запрещён)",
+                cand.repo_url, policy.repos
+            )));
+        }
+        Ok(())
+    };
+    let check_binary = || -> Result<(), SourceSelectionError> {
+        if policy.expected_binary.is_empty()
+            || !is_safe_binary_name(&policy.expected_binary)
+            || cand.binary_name != policy.expected_binary
+        {
+            return Err(untrusted(&format!(
+                "ожидаемое имя бинарника «{}», а в кандидате «{}» — установка под другим именем запрещена",
+                policy.expected_binary, cand.binary_name
+            )));
+        }
+        Ok(())
+    };
+    let check_commit = || -> Result<(), SourceSelectionError> {
+        if cand.commit_sha.as_deref().is_some_and(is_valid_commit_sha) {
+            Ok(())
+        } else {
+            Err(untrusted("отсутствует или некорректен полный 40-значный commit SHA коммита"))
+        }
+    };
+
+    match cand.kind {
+        CandidateKind::GitBranch => {
+            check_repo()?;
+            check_binary()?;
+            check_commit()?;
+            let branch = cand
+                .branch
+                .as_deref()
+                .filter(|b| is_safe_ref_name(b))
+                .ok_or_else(|| untrusted("не указана корректная ветка Git"))?;
+            if is_pr_branch_name(branch) {
+                return Err(untrusted(&format!(
+                    "PR-ветка «{branch}» (ветка pull request, часто код из форка) никогда не ставится Hub как источник"
+                )));
+            }
+            let configured_preview = policy.preview_branches.iter().any(|b| b == branch);
+            if cand.channel == SourceChannel::Preview || configured_preview {
+                if cand.channel != SourceChannel::Preview {
+                    return Err(source_fail(
+                        SourceConflictKind::PreviewNotAllowed,
+                        format!(
+                            "Кандидат «{}»: preview-ветка «{branch}» подана как стабильная (Stable) — запрещено",
+                            cand.source_label
+                        ),
+                    ));
+                }
+                if !configured_preview {
+                    return Err(source_fail(
+                        SourceConflictKind::PreviewNotAllowed,
+                        format!(
+                            "Кандидат «{}»: ветка «{branch}» не входит в явно сконфигурированный список preview-веток",
+                            cand.source_label
+                        ),
+                    ));
+                }
+                if !preview_opt_in {
+                    return Err(source_fail(
+                        SourceConflictKind::PreviewNotAllowed,
+                        format!(
+                            "Кандидат «{}»: preview-канал выключен пользователем (по умолчанию выключен и включается только явным выбором)",
+                            cand.source_label
+                        ),
+                    ));
+                }
+                return Ok((clean_nonprerelease_version(&cand.version), false));
+            }
+            if !policy.stable_branches.iter().any(|b| b == branch) || is_nonstable_branch_name(branch) {
+                return Err(untrusted(&format!(
+                    "ветка «{branch}» не входит в список одобренных стабильных веток {:?} (dev/pr/experimental/preview как stable не допускаются)",
+                    policy.stable_branches
+                )));
+            }
+            Ok((clean_nonprerelease_version(&cand.version), true))
+        }
+        CandidateKind::GitTagRelease => {
+            check_repo()?;
+            check_binary()?;
+            check_commit()?;
+            if cand.channel != SourceChannel::Stable {
+                return Err(untrusted("тег релиза подан не в стабильном канале"));
+            }
+            let tag = cand
+                .tag
+                .as_deref()
+                .filter(|t| is_safe_ref_name(t))
+                .ok_or_else(|| untrusted("не указан корректный тег релиза"))?;
+            let v = extract_version_from_tag(tag)
+                .filter(|v| !is_prerelease_version(v))
+                .ok_or_else(|| untrusted(&format!("тег «{tag}» пустой, некорректный или является prerelease")))?;
+            if let Some(cv) = clean_nonprerelease_version(&cand.version) {
+                if compare_versions(&cv, &v) != std::cmp::Ordering::Equal {
+                    return Err(untrusted(&format!(
+                        "метаданные версии «{cv}» не совпадают с версией тега «{v}»"
+                    )));
+                }
+            } else if cand.version.is_some() {
+                return Err(untrusted("заявленная версия кандидата является prerelease"));
+            }
+            Ok((Some(v), true))
+        }
+        CandidateKind::BinaryReleaseFile | CandidateKind::FlatpakReleaseFile => {
+            if cand.channel != SourceChannel::Stable {
+                return Err(untrusted(
+                    "файл релиза с нестабильным каналом не выбирается как стабильный",
+                ));
+            }
+            if !cand.download_url.starts_with("https://") {
+                return Err(untrusted("URL скачивания релиза должен начинаться с https://"));
+            }
+            let pinned = policy
+                .release_files
+                .iter()
+                .find(|(url, _)| url == &cand.download_url)
+                .ok_or_else(|| {
+                    untrusted(&format!(
+                        "URL файла релиза «{}» не входит в точный список закреплённых URL релизов (проверка по префиксу URL запрещена)",
+                        cand.download_url
+                    ))
+                })?;
+            let expected_sha = &pinned.1;
+            let ok_sha = cand
+                .sha256
+                .as_deref()
+                .filter(|s| is_valid_sha256_hex(s))
+                .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha));
+            if !ok_sha {
+                return Err(untrusted(&format!(
+                    "SHA-256 файла «{}» отсутствует, имеет неверный формат или не совпадает с проверенным SHA-256 каталога",
+                    cand.download_url
+                )));
+            }
+            let tag_str = cand
+                .tag
+                .as_deref()
+                .ok_or_else(|| untrusted("у релиза не указан закреплённый tag"))?;
+            let v = extract_version_from_tag(tag_str)
+                .filter(|v| !is_prerelease_version(v))
+                .ok_or_else(|| {
+                    untrusted(&format!(
+                        "тег релиза «{tag_str}» является prerelease или не содержит версии"
+                    ))
+                })?;
+            if let Some(url_tag) = tag_from_download_url(&cand.download_url) {
+                if url_tag != tag_str {
+                    return Err(untrusted(&format!(
+                        "tag «{tag_str}» кандидата не совпадает с тегом «{url_tag}» внутри URL скачивания"
+                    )));
+                }
+            }
+            if let Some(cv) = clean_nonprerelease_version(&cand.version) {
+                if compare_versions(&cv, &v) != std::cmp::Ordering::Equal {
+                    return Err(untrusted(&format!(
+                        "версия «{cv}» в метаданных не совпадает с тегом «{tag_str}»"
+                    )));
+                }
+            } else if cand.version.is_some() {
+                return Err(untrusted("версия кандидата отмечена как prerelease"));
+            }
+            if cand.kind == CandidateKind::BinaryReleaseFile {
+                check_binary()?;
+            } else {
+                let id_ok = cand
+                    .flatpak_id
+                    .as_deref()
+                    .is_some_and(|id| policy.flatpak_ids.iter().any(|p| p == id));
+                if !id_ok {
+                    return Err(untrusted(
+                        "Flatpak ID файла не совпадает с проверенным Flatpak ID карточки",
+                    ));
+                }
+            }
+            Ok((Some(v), true))
+        }
+        CandidateKind::FlatpakFlathub => {
+            if cand.channel != SourceChannel::Stable {
+                return Err(source_fail(
+                    SourceConflictKind::PreviewNotAllowed,
+                    "Flatpak-источник не в стабильной ветке Flathub",
+                ));
+            }
+            let id_ok = cand
+                .flatpak_id
+                .as_deref()
+                .is_some_and(|id| policy.flatpak_ids.iter().any(|p| p == id));
+            if !id_ok {
+                return Err(untrusted("Flatpak ID не входит в список проверенных ID источника"));
+            }
+            if cand.version.as_deref().is_some_and(is_prerelease_version) {
+                return Err(untrusted("версия Flatpak является prerelease"));
+            }
+            Ok((clean_nonprerelease_version(&cand.version), true))
+        }
+        CandidateKind::SystemPackage => {
+            if cand.channel != SourceChannel::Stable {
+                return Err(untrusted("системный пакет из нестабильного канала"));
+            }
+            let pkg_ok = cand
+                .package_name
+                .as_deref()
+                .is_some_and(|p| policy.system_packages.iter().any(|q| q == p));
+            if !pkg_ok {
+                return Err(untrusted("имя системного пакета не входит в проверенный список"));
+            }
+            let v = clean_nonprerelease_version(&cand.version).map(|s| {
+                s.split('-')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            });
+            Ok((v, true))
+        }
+    }
+}
+
+fn cand_is_git(cand: &SourceCandidate) -> bool {
+    matches!(cand.kind, CandidateKind::GitBranch | CandidateKind::GitTagRelease)
+}
+
+/// Выбирает ровно один проверенный СТАБИЛЬНЫЙ кандидат (или предлагает HubManaged install при внешнем файле)
+/// либо останавливается с понятным объяснением конфликта. Чистая функция: ничего не скачивает и не ставит.
+#[allow(dead_code)]
+fn select_source_plan(
+    app: &AppEntry,
+    policy: &SourcePolicy,
+    preview_opt_in: bool,
+    candidates: &[SourceCandidate],
+    baseline: &InstalledBaseline,
+) -> Result<SourcePlan, SourceSelectionError> {
+    if is_archived_catalog_app(app) {
+        return Err(source_fail(
+            SourceConflictKind::AvailabilityBlocked,
+            format!(
+                "Архивная запись ({}) заблокирована: {}",
+                app.name,
+                catalog_block_reason(app)
+            ),
+        ));
+    }
+    if catalog_availability(app) != CatalogAvailability::Available || !catalog_install_enabled(app) {
+        let av = catalog_availability(app);
+        return Err(source_fail(
+            SourceConflictKind::AvailabilityBlocked,
+            format!(
+                "[{} / {}] Карточка не может ставиться из этого источника. Ни fallback на другой источник, ни сборка dev/форк/непроверенного коммита не выполняются. {}",
+                availability_code(av),
+                catalog_status_label(app, false),
+                catalog_block_reason(app)
+            ),
+        ));
+    }
+
+    if candidates.is_empty() {
+        return Err(source_fail(
+            SourceConflictKind::NoSourceConfigured,
+            "Не получено ни одного кандидата из проверенных настроенных источников; установка и обновление не запускаются"
+                .to_string(),
+        ));
+    }
+
+    // Проверяем КАЖДОГО предложенного кандидата. Не прошедший проверку (чужой URL/форк, PR/dev/preview
+    // как stable, неверный или отсутствующий SHA-256, не тот бинарник, не тот Flatpak ID) -> СТОП без fallback.
+    let mut verified: Vec<(&SourceCandidate, Option<String>, bool)> = Vec::new();
+    for cand in candidates {
+        match verify_candidate_trusted(policy, cand, preview_opt_in) {
+            Ok((ver, is_stable)) => verified.push((cand, ver, is_stable)),
+            Err(err) => {
+                let msg = format!(
+                    "Отказ от выбора источника (без молчаливого fallback): {}.",
+                    err.explanation
+                );
+                return Err(source_fail(err.kind, msg));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Fresh {
+        FreshInstall,
+        Newer,
+        Same,
+        Downgrade,
+    }
+    let base_commit = if baseline.hub_managed {
+        baseline.commit_sha.as_deref()
+    } else {
+        None
+    };
+    let base_version = if baseline.hub_managed {
+        baseline.version.as_deref()
+    } else {
+        None
+    };
+
+    let mut checked: Vec<(&SourceCandidate, Option<String>, bool, Fresh)> = Vec::new();
+    for (cand, eff_version, is_stable) in verified {
+        // Никакого downgrade по версии, даже если это Git-потомок.
+        if baseline.hub_managed && !is_external_catalog_app(app) {
+            if let (Some(bv), Some(cv)) = (base_version, eff_version.as_deref()) {
+                let norm_bv = if cand.kind == CandidateKind::SystemPackage {
+                    bv.split('-').next().unwrap_or(bv).to_string()
+                } else {
+                    bv.to_string()
+                };
+                let norm_cv = if cand.kind == CandidateKind::SystemPackage {
+                    cv.split('-').next().unwrap_or(cv).to_string()
+                } else {
+                    cv.to_string()
+                };
+                if compare_versions(&norm_cv, &norm_bv) == std::cmp::Ordering::Less {
+                    checked.push((cand, eff_version, is_stable, Fresh::Downgrade));
+                    continue;
+                }
+            }
+        }
+
+        let fresh = if !baseline.hub_managed {
+            Fresh::FreshInstall
+        } else if is_external_catalog_app(app) {
+            // Flatpak и системные пакеты обновляет их пакетный менеджер, а не пересборкой Bin/.
+            Fresh::Same
+        } else if cand_is_git(cand) {
+            match base_commit {
+                Some(base_sha) => {
+                    let cand_sha = cand.commit_sha.as_deref().unwrap_or("");
+                    match cand.ancestry {
+                        CommitAncestry::Unrelated => {
+                            return Err(source_fail(
+                                SourceConflictKind::UnrelatedHistory,
+                                format!(
+                                    "Стоп (unrelated history): кандидат «{}» (коммит {}) не имеет общей истории с установленным коммитом {}. Hub не сливает и не перезаписывает несвязанные истории.",
+                                    cand.source_label, cand_sha, base_sha
+                                ),
+                            ));
+                        }
+                        CommitAncestry::Diverged => {
+                            return Err(source_fail(
+                                SourceConflictKind::UnrelatedHistory,
+                                format!(
+                                    "Стоп (история коммитов разошлась — не линейный потомок): кандидат «{}» ({}) не является прямым потомком установленного коммита {}.",
+                                    cand.source_label, cand_sha, base_sha
+                                ),
+                            ));
+                        }
+                        CommitAncestry::Unknown | CommitAncestry::NonGit => {
+                            return Err(source_fail(
+                                SourceConflictKind::Unverifiable,
+                                format!(
+                                    "Стоп (непроверяемая связь коммитов): для кандидата «{}» ({}) связь с установленным коммитом {} не подтверждена (ancestry не проверен). Выбор только по дате коммита запрещён.",
+                                    cand.source_label, cand_sha, base_sha
+                                ),
+                            ));
+                        }
+                        CommitAncestry::SameCommit => Fresh::Same,
+                        CommitAncestry::Ancestor => Fresh::Downgrade,
+                        CommitAncestry::Descendant => {
+                            if cand_sha.eq_ignore_ascii_case(base_sha) {
+                                Fresh::Same
+                            } else {
+                                Fresh::Newer
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if let (Some(bv), Some(cv)) = (base_version, eff_version.as_deref()) {
+                        match compare_versions(cv, bv) {
+                            std::cmp::Ordering::Greater => Fresh::Newer,
+                            std::cmp::Ordering::Equal => Fresh::Same,
+                            std::cmp::Ordering::Less => Fresh::Downgrade,
+                        }
+                    } else {
+                        return Err(source_fail(
+                            SourceConflictKind::Unverifiable,
+                            format!(
+                                "В управляемой папке Bin/ уже есть бинарник `{}`, но его точная версия/коммит из проверенного checkout не подтверждены; невозможно доказать, что кандидат «{}» новее и не является downgrade.",
+                                app.binary, cand.source_label
+                            ),
+                        ));
+                    }
+                }
+            }
+        } else if let (Some(bv), Some(cv)) = (base_version, eff_version.as_deref()) {
+            match compare_versions(cv, bv) {
+                std::cmp::Ordering::Greater => Fresh::Newer,
+                std::cmp::Ordering::Equal => Fresh::Same,
+                std::cmp::Ordering::Less => Fresh::Downgrade,
+            }
+        } else {
+            return Err(source_fail(
+                SourceConflictKind::Unverifiable,
+                format!(
+                    "Управляемый бинарник `{}` уже есть в Bin/, но установленная версия не записана в проверенных метаданных; Hub не ставит кандидата «{}» наугад, чтобы не сделать downgrade.",
+                    app.binary, cand.source_label
+                ),
+            ));
+        };
+        checked.push((cand, eff_version, is_stable, fresh));
+    }
+
+    let pool: Vec<(&SourceCandidate, Option<String>, bool)> = checked
+        .iter()
+        .filter(|entry| entry.3 == Fresh::Newer || entry.3 == Fresh::FreshInstall)
+        .map(|(c, v, st, _)| (*c, v.clone(), *st))
+        .collect();
+
+    if pool.is_empty() {
+        let has_downgrade = checked.iter().any(|entry| entry.3 == Fresh::Downgrade);
+        let listing = checked
+            .iter()
+            .map(|(c, v, _, f)| {
+                let kind_text = match f {
+                    Fresh::Downgrade => "старее установленной (downgrade, отклонён)",
+                    Fresh::Same => "совпадает с текущей версией/коммитом или управляется пакетным менеджером",
+                    Fresh::Newer => "новее",
+                    Fresh::FreshInstall => "новая установка",
+                };
+                format!(
+                    "  • {}: версия {}, коммит {} — {}",
+                    c.source_label,
+                    v.as_deref().unwrap_or("—"),
+                    c.commit_sha.as_deref().unwrap_or("—"),
+                    kind_text
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if has_downgrade {
+            return Err(source_fail(
+                SourceConflictKind::DowngradeRejected,
+                format!(
+                    "Downgrade запрещён: ни один проверенный кандидат не новее установленного (установленная версия {}, коммит {}). Откат к старому релизу/коммиту не выполняется, ничего не ставится:\n{listing}",
+                    baseline.version.as_deref().unwrap_or("не записана"),
+                    baseline.commit_sha.as_deref().unwrap_or("—")
+                ),
+            ));
+        }
+        return Err(source_fail(
+            SourceConflictKind::NotNewer,
+            format!(
+                "Нет новой проверенной версии для установки/обновления (актуальная уже установлена либо источник обновляется пакетным менеджером; версия {} / коммит {}):\n{listing}",
+                baseline.version.as_deref().unwrap_or("—"),
+                baseline.commit_sha.as_deref().unwrap_or("—")
+            ),
+        ));
+    }
+
+    // Дедупликация одного и того же артефакта/коммита и поиск однозначного лидера БЕЗ timestamp.
+    let mut unique_pool: Vec<(&SourceCandidate, Option<String>, bool)> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for item in pool {
+        let key = if item.0.commit_sha.is_some() {
+            format!(
+                "git|{}|{}",
+                repo_key(&item.0.repo_url),
+                item.0
+                    .commit_sha
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            )
+        } else if !item.0.download_url.is_empty() {
+            format!(
+                "file|{}|{}",
+                item.0.download_url,
+                item.0.sha256.as_deref().unwrap_or("").to_ascii_lowercase()
+            )
+        } else {
+            format!(
+                "pkg|{}|{}|{}",
+                item.0.flatpak_id.as_deref().unwrap_or(""),
+                item.0.package_name.as_deref().unwrap_or(""),
+                item.1.as_deref().unwrap_or("")
+            )
+        };
+        if !seen_keys.contains(&key) {
+            seen_keys.push(key);
+            unique_pool.push(item);
+        }
+    }
+
+    if unique_pool.iter().any(|item| item.2) {
+        unique_pool.retain(|item| item.2);
+    }
+
+    let maximals: Vec<(&SourceCandidate, Option<String>, bool)> = unique_pool
+        .iter()
+        .copied()
+        .filter(|(_, my_v, _)| {
+            !unique_pool.iter().any(|(_, other_v, _)| match (other_v, my_v) {
+                (Some(o), Some(m)) => compare_versions(o, m) == std::cmp::Ordering::Greater,
+                _ => false,
+            })
+        })
+        .collect();
+
+    if maximals.len() != 1 {
+        let listing = maximals
+            .iter()
+            .map(|(c, _, _)| {
+                format!(
+                    "  • {} [канал {}, tag {}, branch {}, commit {}, дата {}]",
+                    c.source_label,
+                    source_channel_word(c.channel),
+                    c.tag.as_deref().unwrap_or("—"),
+                    c.branch.as_deref().unwrap_or("—"),
+                    c.commit_sha.as_deref().unwrap_or("—"),
+                    c.date_text.as_deref().unwrap_or("—")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(source_fail(
+            SourceConflictKind::Ambiguous,
+            format!(
+                "Неоднозначность (ambiguous): найдено {} равнозначных проверенных кандидата с одинаковым максимальным уровнем (равная версия или несопоставимые версии разных источников), но разными источниками/коммитами. Hub НЕ выбирает молча ни по дате, ни по порядку списка и НЕ делает fallback — остановлено с объяснением конфликта:\n{listing}",
+                maximals.len()
+            ),
+        ));
+    }
+
+    let (chosen, chosen_ver, is_stable_channel) = maximals[0];
+    let channel = if is_stable_channel {
+        SourceChannel::Stable
+    } else {
+        SourceChannel::Preview
+    };
+    let channel_text = match channel {
+        SourceChannel::Stable => "Stable (стабильный канал)",
+        SourceChannel::Preview => "Preview (preview-канал явно включён пользователем)",
+    };
+
+    let action = if !baseline.hub_managed {
+        if baseline.origin == InstallOrigin::External {
+            SourcePlanAction::HubManagedInstall
+        } else {
+            SourcePlanAction::Install
+        }
+    } else {
+        SourcePlanAction::Update
+    };
+
+    let comparison_why = if !baseline.hub_managed {
+        if baseline.origin == InstallOrigin::External {
+            let ext_note = baseline
+                .external_path
+                .as_ref()
+                .or(baseline.binary_path.as_ref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "внешний путь".into());
+            format!(
+                "На диске есть внешний файл {ext_note} — он НЕ считается установленным/собранным Hub, его ветка и коммит неизвестны Hub и НЕ приписываются. Предлагается отдельное действие управляемой установки Hub (в Bin/ или проверенный пакет); внешний файл и ~/.local/bin не трогаются. "
+            )
+        } else {
+            "Управляемой установки Hub пока нет — чистая установка из проверенного источника карточки. ".to_string()
+        }
+    } else if cand_is_git(chosen) && baseline.commit_sha.is_some() {
+        format!(
+            "Коммит {} проверен как потомок установленного коммита {} в той же официальной истории (git merge-base --is-ancestor). ",
+            chosen.commit_sha.as_deref().unwrap_or("—"),
+            baseline.commit_sha.as_deref().unwrap_or("—")
+        )
+    } else if let (Some(cv), Some(bv)) = (chosen_ver.as_deref(), baseline.version.as_deref()) {
+        format!("Проверенная версия {cv} выше установленной версии {bv}. ")
+    } else {
+        "Кандидат прошёл проверку подтверждённого источника. ".to_string()
+    };
+
+    let trust_why = match chosen.kind {
+        CandidateKind::GitBranch => format!(
+            "Репозиторий и ветка {} совпадают с каноническим источником, это одобренная стабильная ветка. ",
+            chosen.branch.as_deref().unwrap_or("—")
+        ),
+        _ => "Файл/источник взят строго из закреплённого проверенного URL с проверенным SHA-256 (каталог/пакет карточки). ".to_string(),
+    };
+
+    let reason = format!(
+        "{comparison_why}{trust_why}Канал кандидата: {channel_text}. Почему выбран: единственный однозначный лидер среди проверенных применимых и реально более новых кандидатов (сравнение по версии и цепочке коммитов, НЕ по дате/timestamp). Ничего не ставится без явного нажатия пользователем Install/Update."
+    );
+
+    Ok(SourcePlan {
+        app_name: app.name.clone(),
+        source_label: chosen.source_label.clone(),
+        kind: chosen.kind,
+        channel,
+        repo_url: chosen.repo_url.clone(),
+        download_url: chosen.download_url.clone(),
+        flatpak_id: chosen.flatpak_id.clone(),
+        package_name: chosen.package_name.clone(),
+        branch: chosen.branch.clone(),
+        tag: chosen.tag.clone(),
+        version: chosen_ver,
+        commit_sha: chosen.commit_sha.clone(),
+        date_text: chosen.date_text.clone(),
+        date_kind: chosen.date_kind.clone(),
+        sha256: chosen.sha256.clone(),
+        binary_name: policy.expected_binary.clone(),
+        target: describe_target(chosen.kind, &policy.expected_binary, chosen.flatpak_id.as_deref(), chosen.package_name.as_deref()),
+        action,
+        reason,
+        requires_explicit_user_install: true,
+    })
+}
+
+fn source_channel_word(channel: SourceChannel) -> &'static str {
+    match channel {
+        SourceChannel::Stable => "Stable",
+        SourceChannel::Preview => "Preview",
+    }
+}
+
+fn source_plan_display_text(plan: &SourcePlan) -> String {
+    let url_line = if !plan.download_url.is_empty() {
+        plan.download_url.clone()
+    } else if !plan.repo_url.is_empty() {
+        plan.repo_url.clone()
+    } else if let Some(id) = &plan.flatpak_id {
+        format!("Flatpak Flathub ID {id}")
+    } else if let Some(pkg) = &plan.package_name {
+        format!("Системный пакет {pkg}")
+    } else {
+        "—".to_string()
+    };
+    let branch_text = plan.branch.as_deref().unwrap_or("—");
+    let tag_text = plan.tag.as_deref().unwrap_or("—");
+    let ver_text = plan.version.as_deref().unwrap_or("—");
+    let sha_text = plan
+        .commit_sha
+        .as_deref()
+        .unwrap_or("не присваивается (не Git-сборка; проверка по SHA-256 файла / пакетному ID)");
+    let date_text = plan.date_text.as_deref().unwrap_or("не получена");
+    let date_kind = if plan.date_kind.is_empty() {
+        "выбор не делался по дате"
+    } else {
+        plan.date_kind.as_str()
+    };
+    let file_sha_text = plan
+        .sha256
+        .as_deref()
+        .unwrap_or("для Git-сборки проверяются origin, ветка и цепочка коммитов");
+    let action_text = match plan.action {
+        SourcePlanAction::Install => "Установить из проверенного источника",
+        SourcePlanAction::HubManagedInstall => {
+            "Установить отдельную управляемую версию Hub (не трогая внешний бинарник)"
+        }
+        SourcePlanAction::Update => "Обновить управляемую версию Hub",
+    };
+    format!(
+        "План установки / обновления (пока НИЧЕГО не поставлено — показан только план):\n\
+         • Источник: {}\n\
+         • Канал: {}\n\
+         • Репозиторий / URL / ID: {}\n\
+         • Branch: {} | Tag: {}\n\
+         • Версия: {} | Бинарник: {}\n\
+         • Commit SHA: {}\n\
+         • Дата: {} ({})\n\
+         • SHA-256 скачиваемого файла: {}\n\
+         • Цель установки: {}\n\
+         • Рекомендуемое действие: {}\n\
+         • Причина выбора: {}",
+        plan.source_label,
+        source_channel_word(plan.channel),
+        url_line,
+        branch_text,
+        tag_text,
+        ver_text,
+        plan.binary_name,
+        sha_text,
+        date_text,
+        date_kind,
+        file_sha_text,
+        plan.target,
+        action_text,
+        plan.reason
+    )
+}
+
+fn baseline_summary_text(baseline: &InstalledBaseline) -> String {
+    let detail = if baseline.origin == InstallOrigin::External || !baseline.hub_managed {
+        format!(
+            "branch: {} | commit: {} | управляется Hub: {}",
+            baseline.branch.as_deref().unwrap_or("не присваивается"),
+            baseline.commit_sha.as_deref().unwrap_or("не присваивается"),
+            if baseline.hub_managed { "да" } else { "нет" }
+        )
+    } else {
+        format!(
+            "branch: {} | commit: {} | версия: {}",
+            baseline.branch.as_deref().unwrap_or("— (не Git-источник)"),
+            baseline.commit_sha.as_deref().unwrap_or("— (не Git-источник)"),
+            baseline.version.as_deref().unwrap_or("не указана")
+        )
+    };
+    format!("{}\n{}", baseline.status_text, detail)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct SourceChannelPreferences {
+    preview_apps: Vec<String>,
+}
+
+impl SourceChannelPreferences {
+    /// Preview разрешён ТОЛЬКО если канал сконфигурирован в проверенной политике (`preview_branches`
+    /// не пуст) И явно выбран пользователем (`preview_apps` содержит имя приложения).
+    fn is_preview_enabled_for(&self, app: &AppEntry, policy: &SourcePolicy) -> bool {
+        !policy.preview_branches.is_empty()
+            && !is_archived_catalog_app(app)
+            && self.preview_apps.iter().any(|name| name == &app.name)
+    }
+
+    fn load(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Не удалось создать каталог настроек {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Не удалось сериализовать настройки канала источника: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text)
+            .map_err(|e| format!("Не удалось записать настройки канала источника: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Не удалось сохранить настройки канала источника: {e}")
+        })
+    }
+}
+
+fn source_channel_prefs_file(config_dir: &Path) -> PathBuf {
+    config_dir.join("source-channel-prefs.json")
+}
+
+fn legacy_mapping_summary(app: &AppEntry) -> String {
+    match archived_repo_target(&app.name).filter(|_| is_archived_catalog_app(app)) {
+        Some(target) => format!("{} → {}", app.name, target),
+        None => String::new(),
+    }
+}
+
+fn canonical_channel_summary(app: &AppEntry) -> String {
+    if is_archived_catalog_app(app) {
+        return format!("Архивная карточка — прежняя запись. {}", legacy_mapping_summary(app));
+    }
+    if catalog_availability(app) != CatalogAvailability::Available {
+        return format!(
+            "Статус: {} ({}). Установка/обновление disabled. Причина: {}",
+            availability_code(catalog_availability(app)),
+            catalog_status_label(app, false),
+            catalog_block_reason(app)
+        );
+    }
+    if let Some(branch) = source_branch(app) {
+        return format!(
+            "Проверенный источник (Stable, preview выключен по умолчанию): ветка {branch} · репозиторий {} · ожидаемый бинарник {}",
+            { let r: &str = match source_git_repo(app) { Some(sr) => sr, None => app.repo.as_str() }; r },
+            app.binary
+        );
+    }
+    if let Some((url, _)) = binary_release_download(app) {
+        return format!(
+            "Проверенный источник (Stable, preview выключен): релиз-тег {GRAB_RELEASE_TAG} · URL {url} · SHA-256 закреплён в каталоге"
+        );
+    }
+    if let Some((url, _)) = flatpak_download(app) {
+        let tag = tag_from_download_url(url).unwrap_or_else(|| "release".to_string());
+        return format!(
+            "Проверенный источник (Stable, preview выключен): официальный .flatpak тег {tag} · ID {} · URL {url} · SHA-256 закреплён",
+            external_flatpak_id(app).unwrap_or("—")
+        );
+    }
+    if let Some(pkg) = system_package(app) {
+        return format!(
+            "Проверенный источник (Stable): системный пакет дистрибутива «{pkg}» (установка только через окно плана пакета)"
+        );
+    }
+    if let Some(id) = external_flatpak_id(app) {
+        return format!(
+            "Проверенный источник (Stable): официальный Flatpak {id} из Flathub (ярлык ставит пакет со своей иконкой)"
+        );
+    }
+    "Проверенный канал: Stable".to_string()
+}
+
+// Модель текстовой карточки «Программ» (page 0): никаких картинок/значков на карточках.
+fn programs_card_shows_icon() -> bool {
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProgramsCardModel {
+    title: String,
+    status_text: String,
+    source_text: String,
+    description: String,
+    shows_image_icon: bool,
+}
+
+fn programs_card_model(app: &AppEntry, state: &AppState) -> ProgramsCardModel {
+    let title = if is_archived_catalog_app(app) {
+        format!("{} · Прежняя карточка", app.name)
+    } else {
+        app.name
+            .strip_prefix("Nexora")
+            .filter(|suffix| !suffix.is_empty())
+            .map(|suffix| format!("Nexora {suffix}"))
+            .unwrap_or_else(|| app.name.clone())
+    };
+    ProgramsCardModel {
+        title,
+        status_text: installation_status_label(app, state.origin).to_string(),
+        source_text: format!("Источник карточки: {}", catalog_source_kind_label(app)),
+        description: description(&app.name).to_string(),
+        shows_image_icon: programs_card_shows_icon(),
+    }
+}
+
+
+/// Чистое чтение timestamp коммита в явно заданной локальной папке Git (только `git show -s`, БЕЗ сети и папок поиска).
+/// Используется только для честного отображения даты коммита пользователю — выбор источника по дате не производится.
+fn git_commit_unix_timestamp(repo_dir: &Path, sha: &str) -> Option<i64> {
+    if !is_valid_commit_sha(sha) {
+        return None;
+    }
+    run_cmd("git", &["show", "-s", "--format=%ct", sha], Some(repo_dir))
+        .ok()
+        .and_then(|out| out.trim().parse::<i64>().ok())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+// Цель установки и план источника/канала для блока перед кнопками Install/Update (чистые функции, без сети).
+fn describe_target(
+    kind: CandidateKind,
+    binary_name: &str,
+    flatpak_id: Option<&str>,
+    package_name: Option<&str>,
+) -> String {
+    match kind {
+        CandidateKind::FlatpakFlathub => format!(
+            "Проверенный Flatpak ID {} из официального репозитория Flathub (цель — Flatpak-пакет, не Bin/)",
+            flatpak_id.unwrap_or("<flatpak-id>")
+        ),
+        CandidateKind::FlatpakReleaseFile => format!(
+            "Flatpak ID {} (официальный .flatpak файл релиза; цель — Flatpak-пакет в системе, НЕ папка Bin/)",
+            flatpak_id.unwrap_or("<flatpak-id>")
+        ),
+        CandidateKind::SystemPackage => format!(
+            "Системный пакет «{}» через пакетный менеджер дистрибутива (только через окно плана пакета; не Bin/)",
+            package_name.unwrap_or("<package>")
+        ),
+        CandidateKind::GitBranch | CandidateKind::GitTagRelease | CandidateKind::BinaryReleaseFile => {
+            format!(
+                "Bin/{binary_name} — управляемая папка Hub Bin/ (путь к бинарнику: папка Bin/Hub, имя файла {binary_name})"
+            )
+        }
+    }
+}
+
+fn external_copies_fate_text(
+    app: &AppEntry,
+    paths: &AppPaths,
+    origin: InstallOrigin,
+    external_path: Option<&Path>,
+) -> String {
+    let found_path = external_path.map(|p| p.display().to_string());
+    let fate_base = "Внешние копии (~/.local/bin, личные сборки и файлы пользователя) Hub НЕ удаляет, НЕ перезаписывает, НЕ переименовывает и НЕ считает установленными в Hub.";
+    let specific = if !is_external_catalog_app(app) {
+        match origin {
+            InstallOrigin::External => {
+                let p = found_path.unwrap_or_else(|| paths.binary(app).display().to_string());
+                format!(
+                    " Сейчас обнаружен внешний файл {p} — Hub его не ставил, его ветка и коммит НЕ приписываются этому файлу. Установка версии Hub идёт в {bin_target} и открывается отдельным подтверждением HubInstallConfirmation / Job::InstallConfirmed (окно плана с источником и точным снимком внешнего файла).",
+                    bin_target = paths.binary(app).display()
+                )
+            }
+            _ if external_path.is_some() => format!(
+                " Дополнительно найден внешний файл {} — он останется на месте; цель версии Hub — {}.",
+                found_path.as_deref().unwrap_or(""),
+                paths.binary(app).display()
+            ),
+            _ => String::new(),
+        }
+    } else {
+        " Управление копиями в Flatpak/системном пакете выполняет их пакетный менеджер, а не удаление файлов Hub.".to_string()
+    };
+    format!("{fate_base}{specific}")
+}
+
+/// Понятный блок плана источника/канала перед кнопками Install/Update на карточке «Программ».
+/// Всегда чистая функция: не обращается к сети, не клонирует и ничего не устанавливает.
+fn card_install_channel_plan_text(
+    app: &AppEntry,
+    paths: &AppPaths,
+    prefs: &SourceChannelPreferences,
+    origin: InstallOrigin,
+    external_path: Option<&Path>,
+) -> String {
+    let policy = default_source_policy(app);
+    let preview_on = prefs.is_preview_enabled_for(app, &policy);
+    let channel_line = if preview_on {
+        "Preview (явно включён пользователем в допустимом настроенном списке)".to_string()
+    } else {
+        format!(
+            "{} — стабильный канал по умолчанию; preview-канал {} (настройки канала хранятся отдельно в {}, а не в Settings).",
+            source_channel_word(SourceChannel::Stable),
+            if policy.preview_branches.is_empty() {
+                "не сконфигурирован в проверенной политике и выключен"
+            } else {
+                "выключен (нет явного выбора пользователя)"
+            },
+            source_channel_prefs_file(&paths.config).display()
+        )
+    };
+    let fate = external_copies_fate_text(app, paths, origin, external_path);
+
+    if is_archived_catalog_app(app) {
+        return format!(
+            "План источника: недоступен (Прежняя карточка).\n• {}\n• {}", legacy_mapping_summary(app), catalog_block_reason(app)
+        );
+    }
+    if !catalog_install_enabled(app) || catalog_availability(app) != CatalogAvailability::Available {
+        return format!(
+            "План источника и канала (установка из этой карточки запрещена):\n\
+             • Канал: {}\n\
+             • Статус источника: {} — {}\n\
+             • Записанный repo карточки: {}\n\
+             • Ожидаемый бинарник: {}\n\
+             • {}\n\
+             • Правило Hub: ни fallback на другой URL, ни сборка из форка/PR/dev, ни установка непроверенного файла не выполняются.",
+            channel_line,
+            availability_code(catalog_availability(app)),
+            catalog_status_label(app, false),
+            if app.repo.is_empty() { "(не задан)" } else { app.repo.as_str() },
+            if app.binary.is_empty() { "(не задан)" } else { app.binary.as_str() },
+            if catalog_block_reason(app).is_empty() { fate.clone() } else { format!("Причина блокировки: {}", catalog_block_reason(app)) }
+        );
+    }
+
+    let install_what = if catalog_availability(app) == CatalogAvailability::Available && install_action_is_update(origin, app) {
+        "Обновление управляемой версии Hub (только при явном нажатии кнопки «Обновить» ниже и после повторной проверки источника)"
+    } else if origin == InstallOrigin::External {
+        "Установка отдельной управляемой версии Hub рядом с внешним файлом (не замена внешнего файла!)"
+    } else {
+        "Установка из проверенного источника карточки"
+    };
+
+    if let Some((repo, branch)) = source_git_repo(app).zip(source_branch(app)) {
+        return format!(
+            "План источника и канала перед установкой/обновлением (пока ничего не скачано и не поставлено):\n\
+             • Что: {install_what}; скачивается Git-источник (репозиторий {repo}) и собирается Cargo-пакет {} из исходного кода.\n\
+             • Канал: {channel_line}\n\
+             • URL / репозиторий источника: {repo}\n\
+             • Ветка / версия: ветка {branch} (одобренная стабильная ветка; только коммиты исходной официальной истории ветки {branch}); бинарник {}.\n\
+             • Цель установки: управляемый бинарник {} (папка Bin/ Hub — путь {}).\n\
+             • Внешние копии: {fate}",
+            match source_package_name(app) { Some(pn) => pn, None => app.binary.as_str() },
+            app.binary,
+            paths.binary(app).display()
+        );
+    }
+    if let Some((url, sha)) = binary_release_download(app) {
+        let tag = tag_from_download_url(url).unwrap_or_else(|| GRAB_RELEASE_TAG.to_string());
+        let ver = extract_version_from_tag(&tag).unwrap_or_else(|| tag.clone());
+        return format!(
+            "План источника и канала перед установкой/обновлением (пока ничего не скачано и не поставлено):\n\
+             • Что: {install_what}; скачивается официальный бинарный файл релиза без сборки исходников, после проверки SHA-256.\n\
+             • Канал: {channel_line}\n\
+             • URL файла релиза / репозиторий: {url} (репозиторий {GRAB_REPO})\n\
+             • Ветка / версия: релиз-тег {tag}, версия {ver} (закреплённый бинарный релиз, ветка не используется); SHA-256 начинается с {}…; бинарник {}.\n\
+             • Цель установки: управляемый бинарник в папке Bin/ Hub (полный путь: {}).\n\
+             • Внешние копии: {fate}",
+            sha.chars().take(16).collect::<String>(),
+            app.binary,
+            paths.binary(app).display()
+        );
+    }
+    if let Some((url, _sha)) = flatpak_download(app) {
+        let tag = tag_from_download_url(url).unwrap_or_else(|| "release".to_string());
+        let ver = extract_version_from_tag(&tag).unwrap_or_else(|| tag.clone());
+        let fp_id = external_flatpak_id(app).unwrap_or("<flatpak-id>");
+        return format!(
+            "План источника и канала перед установкой/обновлением (пока ничего не скачано и не поставлено):\n\
+             • Что: {install_what}; скачивается официальный .flatpak файл релиза storytold и ПЕРЕД установкой проверяется его SHA-256.\n\
+             • Канал: {channel_line}\n\
+             • URL файла Flatpak / источник: {url} (официальный источник карточки flatpak://URL|SHA-256)\n\
+             • Ветка / версия: релиз-тег {tag}, версия {ver} (ветка не применима — файл закреплённого релиза).\n\
+             • Цель установки: {target}.\n\
+             • Внешние копии: {fate}",
+            target = describe_target(CandidateKind::FlatpakReleaseFile, &policy.expected_binary, Some(fp_id), None)
+        );
+    }
+    if let Some(fp_id) = flatpak_ref(app) {
+        let checked_id = external_flatpak_id(app).unwrap_or(fp_id);
+        return format!(
+            "План источника и канала перед установкой/обновлением (пока ничего не поставлено):\n\
+             • Что: {install_what}; устанавливается официальный пакет Flatpak из Flathub, Hub не клонирует и не собирает его исходники в Bin/.\n\
+             • Канал: {channel_line}\n\
+             • Источник (URL / repo карточки): {} (Flathub)\n\
+             • Ветка / версия: канал Flathub для пакета (ветка не применима; версия пакета Flathub).\n\
+             • Цель установки: Flatpak ID {checked_id} (пакет Flatpak, не папка Bin/; ярлык и значок ставит сам Flatpak-пакет).\n\
+             • Внешние копии: {fate}",
+            app.repo
+        );
+    }
+    if let Some(pkg) = system_package(app) {
+        return format!(
+            "План источника и канала перед установкой/обновлением (пока ничего не поставлено):\n\
+             • Что: {install_what}; ставится системный пакет дистрибутива «{pkg}» (не исходники GitHub и не Bin/ Hub).\n\
+             • Канал: {channel_line}\n\
+             • Источник / ID пакета: {} (системный пакет «{pkg}», проверенный дистрибутивом).\n\
+             • Ветка / версия: стабильный репозиторий пакетов дистрибутива (версия пакета дистрибутива; Git-ветка не применима).\n\
+             • Цель установки: системный пакет «{pkg}» (через окно плана пакетного менеджера с подтверждением).\n\
+             • Внешние копии: {fate}",
+            app.repo
+        );
+    }
+    format!(
+        "План источника: {}",
+        canonical_channel_summary(app)
+    )
+}
+
+fn install_action_is_update(origin: InstallOrigin, app: &AppEntry) -> bool {
+    matches!(
+        origin,
+        InstallOrigin::HubManaged | InstallOrigin::Flatpak | InstallOrigin::SystemPackage
+    ) && !is_external_catalog_app(app)
+}
+
+/// Структурный preview-план источника карточки (для тестов и кнопки «Подробный план» в UI):
+/// строится из проверенного канонического источника карточки без сети и без выполнения установки.
+fn card_source_plan_preview(
+    app: &AppEntry,
+    paths: &AppPaths,
+    origin: InstallOrigin,
+    external_path: Option<&Path>,
+    prefs: &SourceChannelPreferences,
+) -> Result<SourcePlan, SourceSelectionError> {
+    if is_archived_catalog_app(app) || catalog_availability(app) != CatalogAvailability::Available || !catalog_install_enabled(app) {
+        return Err(source_fail(
+            SourceConflictKind::AvailabilityBlocked,
+            catalog_block_reason(app),
+        ));
+    }
+    let policy = default_source_policy(app);
+    let preview_opt_in = prefs.is_preview_enabled_for(app, &policy);
+    let channel = if preview_opt_in {
+        SourceChannel::Preview
+    } else {
+        SourceChannel::Stable
+    };
+    let channel = if policy.preview_branches.is_empty() {
+        SourceChannel::Stable
+    } else {
+        channel
+    };
+    let action = if !matches!(
+        origin,
+        InstallOrigin::HubManaged | InstallOrigin::Flatpak | InstallOrigin::SystemPackage
+    ) {
+        if origin == InstallOrigin::External {
+            SourcePlanAction::HubManagedInstall
+        } else {
+            SourcePlanAction::Install
+        }
+    } else {
+        SourcePlanAction::Update
+    };
+    let binary_name = policy.expected_binary.clone();
+
+    let mut plan = SourcePlan {
+        app_name: app.name.clone(),
+        channel,
+        binary_name: binary_name.clone(),
+        action,
+        requires_explicit_user_install: true,
+        ..SourcePlan::default()
+    };
+
+    if let Some(repo) = source_git_repo(app) {
+        if let Some(branch) = source_branch(app) {
+            plan.kind = CandidateKind::GitBranch;
+            plan.source_label = format!("Официальный Git-репозиторий {repo}");
+            plan.repo_url = repo.to_string();
+            plan.branch = Some(branch.to_string());
+            plan.date_kind = "коммиты измеряются цепочкой предков ветки, выбор НЕ по дате".to_string();
+            plan.reason = format!(
+                "План показывает закреплённый официальный источник карточки ({repo}, ветка {branch}, пакет {} → бинарник {binary_name}). Установка/сборка выполняется только после явного нажатия кнопки и проверки origin/ветки/Cargo.toml/потомков коммитов.",
+                match source_package_name(app) { Some(pn) => pn, None => binary_name.as_str() }
+            );
+        }
+    } else if let Some((url, sha)) = binary_release_download(app) {
+        let tag = tag_from_download_url(url).unwrap_or_else(|| GRAB_RELEASE_TAG.to_string());
+        let version = extract_version_from_tag(&tag);
+        plan.kind = CandidateKind::BinaryReleaseFile;
+        plan.source_label = format!("Официальный бинарный релиз {tag} ({repo_name})", repo_name = "NexoraGrab");
+        plan.repo_url = GRAB_REPO.to_string();
+        plan.download_url = url.to_string();
+        plan.tag = Some(tag);
+        plan.version = version;
+        plan.sha256 = Some(sha.to_string());
+        plan.date_kind = "проверка по SHA-256 файла релиза, выбор НЕ по дате".to_string();
+        plan.reason = format!(
+            "План ссылается на закреплённый файл релиза {url} с проверенным SHA-256 {sha}; другой URL, неправильный SHA-256 или prerelease отклоняются без fallback."
+        );
+    } else if let Some((url, sha)) = flatpak_download(app) {
+        let tag = tag_from_download_url(url).unwrap_or_else(|| "v0.0.0".to_string());
+        let version = extract_version_from_tag(&tag);
+        plan.kind = CandidateKind::FlatpakReleaseFile;
+        plan.source_label = format!("Официальный Flatpak-файл релиза для {}", app.name);
+        plan.download_url = url.to_string();
+        plan.flatpak_id = external_flatpak_id(app).map(str::to_string);
+        plan.tag = Some(tag);
+        plan.version = version;
+        plan.sha256 = Some(sha.to_string());
+        plan.date_kind = "проверка по SHA-256 файла релиза до установки, выбор НЕ по дате".to_string();
+        plan.reason = format!(
+            "План ставит официальный .flatpak из {url} с проверкой SHA-256 {sha} до установки; Flatpak ID {}",
+            external_flatpak_id(app).unwrap_or("—")
+        );
+    } else if let Some(fp_id) = flatpak_ref(app) {
+        let checked_id = external_flatpak_id(app).unwrap_or(fp_id);
+        plan.kind = CandidateKind::FlatpakFlathub;
+        plan.source_label = format!("Официальный Flatpak в Flathub ({checked_id})");
+        plan.repo_url = app.repo.clone();
+        plan.flatpak_id = Some(checked_id.to_string());
+        plan.date_kind = "пакетный канал Flathub".to_string();
+        plan.reason = format!(
+            "Карточка ставится только по проверенному Flatpak ID {checked_id} из Flathub (источник {}); ярлык и иконку ставит сам Flatpak-пакет.",
+            app.repo
+        );
+    } else if let Some(pkg) = system_package(app) {
+        plan.kind = CandidateKind::SystemPackage;
+        plan.source_label = format!("Системный пакет дистрибутива «{pkg}»");
+        plan.repo_url = app.repo.clone();
+        plan.package_name = Some(pkg.to_string());
+        plan.date_kind = "репозиторий пакетов дистрибутива".to_string();
+        plan.reason = format!(
+            "Карточка ставится системным пакетом «{pkg}» через пакетный менеджер дистрибутива (источник {}) после окна плана пакета.",
+            app.repo
+        );
+    } else {
+        return Err(source_fail(
+            SourceConflictKind::NoSourceConfigured,
+            "Для карточки не определён проверенный тип источника".to_string(),
+        ));
+    }
+
+    plan.target = match plan.kind {
+        CandidateKind::GitBranch | CandidateKind::BinaryReleaseFile => {
+            format!("{} (Bin/)", paths.binary(app).display())
+        }
+        _ => describe_target(
+            plan.kind,
+            &plan.binary_name,
+            plan.flatpak_id.as_deref(),
+            plan.package_name.as_deref(),
+        ),
+    };
+
+    if origin == InstallOrigin::External {
+        plan.reason.push_str(&format!(
+            " Найден внешний файл ({}) — он не считается установкой Hub, его ветка/коммит не приписываются и он НЕ удаляется; установка версии Hub идёт по явному подтверждению HubInstallConfirmation в цель {}.",
+            external_path
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.local/bin".to_string()),
+            paths.binary(app).display()
+        ));
+    }
+
+    Ok(plan)
+}
+
+
 fn job_guard_reason(job: &Job) -> Option<String> {
     match job {
         Job::Install(app) | Job::Update(app) => {
@@ -4858,6 +6873,8 @@ fn job_guard_reason(job: &Job) -> Option<String> {
         Job::Remove(app) => {
             if is_archived_catalog_app(app) {
                 Some(catalog_block_reason(app))
+            } else if is_external_catalog_app(app) {
+                Some("Удаление через Hub запрещено для приложений из Flatpak или системного пакета (is_external_catalog_app): их удаляет только пакетный менеджер. Hub удаляет только обычный управляемый файл из папки Bin/ и ярлык Hub с меткой X-Nexora-Card, не трогая внешние файлы и немаркированные .desktop.".into())
             } else {
                 None
             }
@@ -5114,8 +7131,10 @@ fn process_job(
                 return;
             }
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let xdg_data_home = dirs::data_home();
             match remove_hub_owned_files_in(&app, paths, &home) {
                 Ok(message) => {
+                    let _ = remove_shortcut_with_data_home_in(&app, &home, xdg_data_home.as_deref());
                     refresh_desktop_cache(&home);
                     let _ = events.send(Event::Finished(app.name.clone(), true, message));
                 }
@@ -5621,29 +7640,7 @@ fn process_job(
     }
 }
 
-fn color_for(name: &str) -> egui::Color32 {
-    match name {
-        "NexoraStudio" => egui::Color32::from_rgb(112, 79, 214),
-        "NexoraRec" => egui::Color32::from_rgb(224, 83, 76),
-        "NexoraFX" => egui::Color32::from_rgb(163, 81, 205),
-        "NexoraPlay" => egui::Color32::from_rgb(49, 171, 194),
-        "NexoraMusic" => egui::Color32::from_rgb(26, 166, 151),
-        "NexoraShot" => egui::Color32::from_rgb(74, 123, 230),
-        "NexoraGrab" => egui::Color32::from_rgb(214, 157, 45),
-        "NexoraConvert" => egui::Color32::from_rgb(239, 115, 63),
-        _ => {
-            let palette = [
-                egui::Color32::from_rgb(44, 186, 145),
-                egui::Color32::from_rgb(78, 146, 240),
-                egui::Color32::from_rgb(194, 88, 217),
-                egui::Color32::from_rgb(239, 115, 63),
-                egui::Color32::from_rgb(228, 175, 47),
-                egui::Color32::from_rgb(50, 174, 194),
-            ];
-            palette[name.bytes().fold(0usize, |sum, b| sum + b as usize) % palette.len()]
-        }
-    }
-}
+
 fn description(name: &str) -> &'static str {
     match name {
         "NexoraStudio" => "Монтаж видео на Rust/egui · ветка main; бинарник kadrix-studio (проект ранее назывался KadrixStudio)",
@@ -5670,246 +7667,7 @@ fn description(name: &str) -> &'static str {
         _ => "Приложение из каталога Nexora",
     }
 }
-fn card_icon(ui: &mut egui::Ui, name: &str, texture: Option<&egui::TextureHandle>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-    if let Some(texture) = texture {
-        ui.painter().image(
-            texture.id(),
-            rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
-        return;
-    }
-    let color = color_for(name);
-    ui.painter().rect_filled(rect, 12.0, color);
-    let center = rect.center();
-    let white = egui::Color32::from_rgb(247, 249, 255);
-    let variant = match name {
-        "NexoraStudio" => 6,
-        "NexoraRec" => 2,
-        "NexoraFX" => 8,
-        "NexoraPlay" => 7,
-        "NexoraMusic" => 9,
-        "NexoraShot" => 0,
-        "NexoraGrab" => 10,
-        "NexoraConvert" => 3,
-        _ => (name.bytes().fold(0usize, |sum, b| sum + b as usize) % 6) as u8,
-    };
-    match variant {
-        0 => {
-            ui.painter().rect_stroke(
-                rect.shrink(13.0),
-                7.0,
-                egui::Stroke::new(3.0_f32, white),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter()
-                .circle_stroke(center, 11.0, egui::Stroke::new(3.0_f32, white));
-            ui.painter().circle_filled(
-                egui::pos2(rect.right() - 18.0, rect.top() + 18.0),
-                3.0,
-                white,
-            );
-        }
-        1 => {
-            for (i, height) in [15.0, 27.0, 19.0, 32.0, 13.0].iter().enumerate() {
-                let x = rect.left() + 15.0 + i as f32 * 8.0;
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(x, center.y - *height / 2.0),
-                        egui::pos2(x, center.y + *height / 2.0),
-                    ],
-                    egui::Stroke::new(3.0_f32, white),
-                );
-            }
-        }
-        2 => {
-            ui.painter().circle_stroke(
-                center,
-                21.0,
-                egui::Stroke::new(4.0_f32, egui::Color32::from_rgb(255, 120, 112)),
-            );
-            ui.painter()
-                .circle_stroke(center, 14.0, egui::Stroke::new(2.0_f32, white));
-            ui.painter().circle_filled(center, 6.0, white);
-        }
-        3 => {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left() + 17.0, center.y - 7.0),
-                    egui::pos2(rect.right() - 16.0, center.y - 7.0),
-                ],
-                egui::Stroke::new(3.0_f32, white),
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.right() - 16.0, center.y + 7.0),
-                    egui::pos2(rect.left() + 17.0, center.y + 7.0),
-                ],
-                egui::Stroke::new(3.0_f32, white),
-            );
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(rect.right() - 16.0, center.y - 13.0),
-                    egui::pos2(rect.right() - 8.0, center.y - 7.0),
-                    egui::pos2(rect.right() - 16.0, center.y - 1.0),
-                ],
-                white,
-                egui::Stroke::NONE,
-            ));
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(rect.left() + 16.0, center.y + 1.0),
-                    egui::pos2(rect.left() + 8.0, center.y + 7.0),
-                    egui::pos2(rect.left() + 16.0, center.y + 13.0),
-                ],
-                white,
-                egui::Stroke::NONE,
-            ));
-        }
-        4 => {
-            ui.painter().rect_stroke(
-                rect.shrink(13.0),
-                4.0,
-                egui::Stroke::new(3.0_f32, white),
-                egui::StrokeKind::Inside,
-            );
-            for y in [center.y - 9.0, center.y, center.y + 9.0] {
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(rect.left() + 20.0, y),
-                        egui::pos2(rect.right() - 20.0, y),
-                    ],
-                    egui::Stroke::new(2.0_f32, white),
-                );
-            }
-        }
-        5 => {
-            let points: Vec<egui::Pos2> = (0..10)
-                .map(|i| {
-                    let angle = i as f32 * std::f32::consts::PI / 5.0 - std::f32::consts::FRAC_PI_2;
-                    let radius = if i % 2 == 0 { 21.0 } else { 9.0 };
-                    egui::pos2(
-                        center.x + angle.cos() * radius,
-                        center.y + angle.sin() * radius,
-                    )
-                })
-                .collect();
-            ui.painter().add(egui::Shape::convex_polygon(
-                points,
-                white,
-                egui::Stroke::NONE,
-            ));
-        }
-        8 => {
-            for (index, x) in [rect.left() + 18.0, center.x, rect.right() - 18.0]
-                .iter()
-                .enumerate()
-            {
-                ui.painter().line_segment(
-                    [
-                        egui::pos2(*x, rect.top() + 15.0),
-                        egui::pos2(*x, rect.bottom() - 15.0),
-                    ],
-                    egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(216, 224, 250)),
-                );
-                let knob_y = [center.y - 8.0, center.y + 9.0, center.y - 1.0][index];
-                ui.painter().circle_filled(
-                    egui::pos2(*x, knob_y),
-                    5.0,
-                    egui::Color32::from_rgb(95, 244, 217),
-                );
-            }
-        }
-        9 => {
-            ui.painter()
-                .circle_stroke(center, 22.0, egui::Stroke::new(3.0_f32, white));
-            ui.painter().circle_stroke(
-                center,
-                14.0,
-                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(206, 255, 249)),
-            );
-            ui.painter().circle_filled(center, 4.0, white);
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x + 4.0, center.y + 4.0),
-                    egui::pos2(rect.right() - 8.0, rect.bottom() - 8.0),
-                ],
-                egui::Stroke::new(2.0_f32, white),
-            );
-        }
-        10 => {
-            let rocket = vec![
-                egui::pos2(center.x, rect.top() + 8.0),
-                egui::pos2(center.x + 10.0, center.y + 8.0),
-                egui::pos2(center.x + 6.0, center.y + 14.0),
-                egui::pos2(center.x - 6.0, center.y + 14.0),
-                egui::pos2(center.x - 10.0, center.y + 8.0),
-            ];
-            ui.painter().add(egui::Shape::convex_polygon(
-                rocket,
-                white,
-                egui::Stroke::NONE,
-            ));
-            ui.painter()
-                .circle_filled(egui::pos2(center.x, center.y - 4.0), 3.0, color);
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y + 15.0),
-                    egui::pos2(center.x, rect.bottom() - 10.0),
-                ],
-                egui::Stroke::new(3.0_f32, white),
-            );
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(center.x - 8.0, rect.bottom() - 17.0),
-                    egui::pos2(center.x, rect.bottom() - 8.0),
-                    egui::pos2(center.x + 8.0, rect.bottom() - 17.0),
-                ],
-                white,
-                egui::Stroke::NONE,
-            ));
-        }
-        7 => {
-            ui.painter()
-                .circle_stroke(center, 20.0, egui::Stroke::new(3.0_f32, white));
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(center.x - 6.0, center.y - 10.0),
-                    egui::pos2(center.x + 11.0, center.y),
-                    egui::pos2(center.x - 6.0, center.y + 10.0),
-                ],
-                white,
-                egui::Stroke::NONE,
-            ));
-        }
-        6 => {
-            ui.painter().rect_stroke(
-                rect.shrink(12.0),
-                5.0,
-                egui::Stroke::new(3.0_f32, white),
-                egui::StrokeKind::Inside,
-            );
-            for y in [rect.top() + 17.0, rect.bottom() - 17.0] {
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.left() + 17.0, y), 2.3, white);
-                ui.painter()
-                    .circle_filled(egui::pos2(rect.right() - 17.0, y), 2.3, white);
-            }
-            ui.painter().add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(center.x - 5.0, center.y - 9.0),
-                    egui::pos2(center.x + 9.0, center.y),
-                    egui::pos2(center.x - 5.0, center.y + 9.0),
-                ],
-                white,
-                egui::Stroke::NONE,
-            ));
-        }
-        _ => {}
-    }
-}
+
 
 #[derive(Clone)]
 struct WorkspaceItem {
@@ -6255,11 +8013,12 @@ struct Nexora {
     logs: HashMap<String, VecDeque<String>>,
     log_bytes: HashMap<String, usize>,
     pending_packages: HashSet<String>,
-    icons: HashMap<String, Option<egui::TextureHandle>>,
     show_logs: Option<String>,
     app_info: Option<AppInfo>,
     confirm_package: Option<PackageInstallConfirmation>,
     confirm_hub_install: Option<HubInstallConfirmation>,
+    source_plans: HashMap<String, String>,
+    channel_prefs: SourceChannelPreferences,
     craft_registry: craft_projects::CraftFolderRegistry,
     craft_files: Vec<craft_projects::CraftFileItem>,
     craft_scanned: bool,
@@ -6329,6 +8088,7 @@ impl Nexora {
         let craft_registry = craft_projects::CraftFolderRegistry::load(
             &craft_projects::craft_registry_file(&paths.config),
         );
+        let channel_prefs = SourceChannelPreferences::load(&source_channel_prefs_file(&paths.config));
         Self {
             settings,
             paths,
@@ -6341,11 +8101,12 @@ impl Nexora {
             logs: HashMap::new(),
             log_bytes: HashMap::new(),
             pending_packages: HashSet::new(),
-            icons: HashMap::new(),
             show_logs: None,
             app_info: None,
             confirm_package: None,
             confirm_hub_install: None,
+            source_plans: HashMap::new(),
+            channel_prefs,
             craft_registry,
             craft_files: Vec::new(),
             craft_scanned: false,
@@ -6507,38 +8268,7 @@ impl Nexora {
             self.notice = message;
         }
     }
-    fn load_icon(&mut self, ctx: &egui::Context, app: &AppEntry) -> Option<egui::TextureHandle> {
-        if let Some(icon) = self.icons.get(&app.name) {
-            return icon.clone();
-        }
-        let path = self.paths.app(app).join("assets/icon.png");
-        let image = if let Some(bytes) = bundled_icon_bytes(app) {
-            image::load_from_memory(bytes).ok()
-        } else {
-            fs::metadata(&path)
-                .ok()
-                .filter(|metadata| metadata.len() <= 8 * 1024 * 1024)
-                .and_then(|_| image::image_dimensions(&path).ok())
-                .filter(|(width, height)| *width <= 2048 && *height <= 2048)
-                .and_then(|_| image::open(&path).ok())
-        };
-        let decoded = image.map(|image| {
-            let rgba = image.thumbnail(256, 256).to_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            ctx.load_texture(
-                format!("icon:{}", app.name),
-                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        if self.icons.len() >= 64 {
-            if let Some(oldest) = self.icons.keys().next().cloned() {
-                self.icons.remove(&oldest);
-            }
-        }
-        self.icons.insert(app.name.clone(), decoded.clone());
-        decoded
-    }
+
     fn add_app(&mut self) {
         let repo = self
             .add_repo
@@ -6648,13 +8378,7 @@ impl Nexora {
             state.origin,
             InstallOrigin::HubManaged | InstallOrigin::Flatpak | InstallOrigin::SystemPackage
         );
-        let display_name = app
-            .name
-            .strip_prefix("Nexora")
-            .filter(|suffix| !suffix.is_empty())
-            .map(|suffix| format!("Nexora {suffix}"))
-            .unwrap_or_else(|| app.name.clone());
-        let texture = self.load_icon(ui.ctx(), &app);
+        let model = programs_card_model(&app, &state);
         let card = egui::Frame::new()
             .fill(palette.raised)
             .stroke(egui::Stroke::new(1.0_f32, palette.line))
@@ -6663,14 +8387,12 @@ impl Nexora {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    card_icon(ui, &app.name, texture.as_ref());
-                    ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.set_width((ui.available_width() - 28.0).max(0.0));
                         ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(&display_name).size(18.0).strong().color(palette.ink)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(model.title.as_str()).size(18.0).strong().color(palette.ink)).truncate());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                ui.menu_button(egui::RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE_VERTICAL).size(18.0), |ui| {
+                                ui.menu_button("Меню", |ui| {
                                     if ui.button("Информация о программе").clicked() { let _ = self.enqueue_job(Job::InspectApp(app.clone())); ui.close_menu(); }
                                     let launch_source_ready = catalog_launch_enabled(&app) && verified_installed;
                                     if ui.add_enabled(!state.busy && launch_source_ready, egui::Button::new("Запустить (из источника карточки)")).clicked() { let _ = self.enqueue_job(Job::Launch(app.clone())); ui.close_menu(); }
@@ -6696,6 +8418,13 @@ impl Nexora {
                                     }
                                     if ui.add_enabled(!state.busy && hub_managed && !is_external_catalog_app(&app), egui::Button::new("Создать ярлык версии Hub в меню приложений")).clicked() { if self.enqueue_job(Job::Shortcut(app.clone())) { self.notice = "Создаётся ярлык управляемой версии Hub (Bin/)…".into(); } ui.close_menu(); }
                                     if ui.button("Показать журнал").clicked() { self.show_logs = Some(app.name.clone()); ui.close_menu(); }
+                                    if ui.button("Подробный план источника (без установки)").clicked() {
+                                        match card_source_plan_preview(&app, &self.paths, state.origin, state.external_path.as_deref().or(state.origin_path.as_deref()), &self.channel_prefs) {
+                                            Ok(plan) => { self.source_plans.insert(app.name.clone(), source_plan_display_text(&plan)); }
+                                            Err(err) => { self.source_plans.insert(app.name.clone(), format!("План источника заблокирован (установка отключена): {}", err.explanation)); }
+                                        }
+                                        ui.close_menu();
+                                    }
                                     if ui.add_enabled(!state.busy && hub_managed && removable_hub_binary(&self.paths, &app).is_some(), egui::Button::new("Удалить программу (только версию Hub из Bin/)")).clicked() {
                                         if self.enqueue_job(Job::Remove(app.clone())) { let state = self.states.entry(app.name.clone()).or_default(); state.busy = true; state.error = false; state.status = "Удаление управляемой копии из Bin/…".into(); }
                                         ui.close_menu();
@@ -6711,37 +8440,32 @@ impl Nexora {
                                 });
                             });
                         });
-                        ui.add(egui::Label::new(egui::RichText::new(description(&app.name)).size(12.0).color(palette.muted)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(model.description.as_str()).size(12.0).color(palette.muted)).wrap());
                     });
                 });
 
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
-                    let status = installation_status_label(&app, state.origin);
+                    let status = model.status_text.as_str();
                     let status_color = if verified_installed { egui::Color32::from_rgb(104, 207, 144) }
                         else if state.origin == InstallOrigin::External || availability == CatalogAvailability::InDevelopment || availability == CatalogAvailability::SourceUnverified { egui::Color32::from_rgb(241, 181, 94) }
                         else { palette.muted };
                     egui::Frame::new().fill(palette.sunken).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
                         ui.label(egui::RichText::new(status).size(11.0).strong().color(status_color));
                     });
-                    ui.label(egui::RichText::new(format!("Источник карточки: {}", catalog_source_kind_label(&app))).size(11.0).color(palette.muted));
+                    ui.label(egui::RichText::new(model.source_text.as_str()).size(11.0).color(palette.muted));
                     if state.update && hub_managed { ui.label(egui::RichText::new("Есть обновление").size(11.0).strong().color(egui::Color32::from_rgb(248, 160, 69))); }
                 });
 
-                if !is_external_catalog_app(&app) || state.origin == InstallOrigin::External {
-                    let explanation = card_origin_explanation(&app, state.origin, state.origin_path.as_deref());
-                    if !explanation.is_empty() {
-                        ui.add_space(4.0);
-                        let exp_color = if state.origin == InstallOrigin::External { egui::Color32::from_rgb(232, 184, 112) } else { palette.muted };
-                        ui.add(egui::Label::new(egui::RichText::new(&explanation).size(11.0).color(exp_color)).wrap());
-                        if state.origin == InstallOrigin::HubManaged && !state.last_commit.is_empty() {
-                            ui.label(egui::RichText::new(format!("Дата последнего коммита клона исходников Hub (Apps/{}): {}", app.name, state.last_commit)).size(10.5).color(palette.muted).monospace());
-                        }
-                    }
-                } else if state.origin == InstallOrigin::Flatpak || state.origin == InstallOrigin::SystemPackage {
-                    let explanation = card_origin_explanation(&app, state.origin, state.origin_path.as_deref());
+                debug_assert!(!model.shows_image_icon, "app_card is strictly text-only (icons live only in menu shortcuts)");
+                let explanation = card_origin_explanation(&app, state.origin, state.origin_path.as_deref());
+                if !explanation.is_empty() {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(egui::RichText::new(&explanation).size(11.0).color(palette.muted)).wrap());
+                    let exp_color = if state.origin == InstallOrigin::External { egui::Color32::from_rgb(232, 184, 112) } else { palette.muted };
+                    ui.add(egui::Label::new(egui::RichText::new(&explanation).size(11.0).color(exp_color)).wrap());
+                }
+                if state.origin == InstallOrigin::HubManaged && source_branch(&app).is_some() && !state.last_commit.is_empty() {
+                    ui.label(egui::RichText::new(format!("Дата последнего коммита управляемого клона исходников Hub (Apps/{}): {}", app.name, state.last_commit)).size(10.5).color(palette.muted).monospace());
                 }
 
                 if let Some(ext) = &state.external_path {
@@ -6780,6 +8504,15 @@ impl Nexora {
                 }
 
                 ui.add_space(10.0);
+                let source_plan_text = card_install_channel_plan_text(&app, &self.paths, &self.channel_prefs, state.origin, state.external_path.as_deref().or(state.origin_path.as_deref()));
+                egui::Frame::new().fill(palette.sunken).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&source_plan_text).size(10.8).color(palette.muted)).wrap());
+                    if let Some(detail) = self.source_plans.get(&app.name) {
+                        ui.add_space(4.0);
+                        ui.add(egui::Label::new(egui::RichText::new(detail).size(10.6).color(palette.ink)).wrap());
+                    }
+                });
+                ui.add_space(8.0);
                 let has_external_copy = !is_external_catalog_app(&app) && (state.external_path.is_some() || state.origin == InstallOrigin::External);
                 let (label, enabled, action) = if state.busy || package_pending {
                     ("Подготовка…".to_string(), false, 0u8)
@@ -7333,6 +9066,7 @@ impl Nexora {
 
         egui::Frame::group(ui.style()).fill(egui::Color32::from_rgb(20, 25, 34)).inner_margin(14.0).corner_radius(10.0).show(ui, |ui| {
             ui.label(egui::RichText::new(format!("Корень Craft Projects: {}", craft_root.display())).size(13.0).strong().monospace().color(egui::Color32::from_rgb(206, 228, 240)));
+            ui.label(egui::RichText::new("Корень папки документов Craft: <Documents>/Nexora/Craft Projects · четыре точные подпапки внутри: WordCraft, PdfCraft, GridCraft, DeckCraft. Они создаются ТОЛЬКО явной кнопкой ниже и только вместе с корнем Craft Projects (никогда в Projects/<Craft> и никогда автоматически при открытии вкладки).").size(11.8).color(egui::Color32::from_rgb(180, 200, 216)));
             ui.label(egui::RichText::new(if is_fallback { "Запасной путь (системная папка «Документы» не определена; подробности ниже)" } else { "Папка XDG «Документы» системы (`dirs::document_dir()`)" }).size(11.5).color(egui::Color32::GRAY));
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -7453,15 +9187,14 @@ impl Nexora {
         }
 
         ui.add_space(10.0);
-        egui::CollapsingHeader::new("Как файл связан с программой Craft: правила по папкам и проверенным расширениям")
+        egui::CollapsingHeader::new("Как файл связан с программой Craft: только по папке (Craft Projects или ваша явно выбранная папка)")
             .id_salt("craft_linking_rules")
             .default_open(true)
             .show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new("Приоритет ровно такой: (1) путь лежит внутри подпапки приложения `<Craft Projects>/<WordCraft|PdfCraft|GridCraft|DeckCraft>/…` → принадлежит этой программе независимо от расширения; (2) иначе лежит внутри папки, которую вы сами добавили для этой программы (при вложенности побеждает самая вложенная папка) → принадлежит ей; (3) иначе — только по расширению из проверенного списка диалога Open этой программы.").size(12.0)).wrap());
-                ui.add(egui::Label::new(egui::RichText::new(format!("WordCraft (фильтр «Documents» диалога Open v0.21.0, {} расширений — список импорта контактов csv/xlsx НЕ включён): {}.", craft_projects::craft_extensions("WordCraft").len(), craft_projects::craft_extensions("WordCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
-                ui.add(egui::Label::new(egui::RichText::new(format!("GridCraft (.mime.xml, Info.plist, Open v0.20.0): {}. PdfCraft (Info.plist `CFBundleTypeRole=Editor`, MimeType `application/pdf`, Open v0.23.2): `pdf` — PDF-документы, НЕ «проектный формат .pdfcraft», такого расширения не существует.", craft_projects::craft_extensions("GridCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
-                ui.add(egui::Label::new(egui::RichText::new(format!("DeckCraft (`.mime.xml` `application/x-deckcraft` и Open v0.20.0): {} — `deckcraft` это нативный формат файла презентации DeckCraft.", craft_projects::craft_extensions("DeckCraft").join(", "))).size(11.5).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
-                ui.add(egui::Label::new(egui::RichText::new("Примеры честной связи: `word-черновик.csv` вне папок WordCraft — НЕ документ WordCraft (по расширению это таблица CSV, относится к GridCraft); отчёт `.pdf` вне папок — только PdfCraft; файл `.deckcraft` — только DeckCraft. По папке можно найти и другие открываемые приложением форматы (например PDF, экспортированный в подпапку WordCraft), но по расширению вне папок каждый файл однозначен. Hub никогда не перемещает и не удаляет файлы.").size(11.5).color(egui::Color32::from_rgb(210, 192, 140))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Строгие правила без fallback по расширению: (1) файл строго ВНУТРИ одной из 4 подпапок <Documents>/Nexora/Craft Projects/{WordCraft, PdfCraft, GridCraft, DeckCraft} — принадлежит этой программе независимо от расширения (сама подпапка, сам корень Craft Projects и любой файл прямо в корне, например `craft_root/Отчёт.DOCX`, НЕ привязываются); (2) иначе файл строго ВНУТРИ папки, которую вы сами явно добавили для этой программы ниже в реестре (при вложенных папках побеждает самая вложенная — deepest wins; при равной глубине побеждает порядок WordCraft, PdfCraft, GridCraft, DeckCraft) — принадлежит этой программе.").size(12.0)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Вне этих папок расширение НИКОГДА не привязывает файл: `.csv`, `.odt`, `.docx`, `.pdf`, `.PPTX` (и верхний регистр), `.deckcraft` и любые другие расширения в ~/Downloads или произвольной папке НЕ создают связь с программой и возвращают «не привязан». Слова wordcraft, pdf, deck в имени файла также ничего не привязывают.").size(11.5).color(egui::Color32::from_rgb(210, 192, 140))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Справочно — форматы диалога Open самих программ (это НЕ правило привязки): WordCraft (Open v0.21.0, {} расширений): {}.", craft_projects::craft_extensions("WordCraft").len(), craft_projects::craft_extensions("WordCraft").join(", "))).size(11.3).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Справочно о форматах: GridCraft — {}; PdfCraft — только PDF (.pdf, формата `.pdfcraft` не существует); DeckCraft — нативный `.deckcraft` (application/x-deckcraft) и форматы PowerPoint ({}). Hub никогда не перемещает, не переименовывает, не копирует и не удаляет ваши файлы.", craft_projects::craft_extensions("GridCraft").join(", "), craft_projects::craft_extensions("DeckCraft").join(", "))).size(11.3).color(egui::Color32::from_rgb(180, 186, 198))).wrap());
             });
 
         ui.add_space(10.0);
@@ -7690,6 +9423,17 @@ impl Nexora {
             if ui.button("Сохранить настройки").clicked() { save_settings(&self.settings, &self.paths); let _ = self.enqueue_job(Job::SaveSettings(self.settings.clone())); self.notice = "Настройки сохранены".into(); }
             ui.add_space(16.0);
             ui.separator();
+            ui.label(egui::RichText::new("Канал источников программ").strong());
+            ui.label(format!("Сейчас используется канал: {} (preview по умолчанию выключен; включается только при явном выборе пользователем для настроенного источника). Настройки канала хранятся отдельно от карточек и Settings в файле {}.", source_channel_word(SourceChannel::Stable), source_channel_prefs_file(&self.paths.config).display()));
+            if ui.button("Сохранить настройку стабильного канала (Stable)").clicked() {
+                self.channel_prefs.preview_apps.clear();
+                match self.channel_prefs.save(&source_channel_prefs_file(&self.paths.config)) {
+                    Ok(()) => self.notice = format!("Настройки канала сохранены в {} (Stable; установки без явного нажатия на карточке не выполняются).", source_channel_prefs_file(&self.paths.config).display()),
+                    Err(error) => self.notice = error,
+                }
+            }
+            ui.add_space(16.0);
+            ui.separator();
             ui.label(egui::RichText::new("Дополнительно").strong());
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
@@ -7830,7 +9574,6 @@ impl eframe::App for Nexora {
                 }
                 Event::Finished(app, ok, status) => {
                     self.operations.finish(&app);
-                    self.icons.remove(&app);
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false;
                     state.progress = if ok { 1.0 } else { 0.0 };
@@ -8086,10 +9829,10 @@ impl eframe::App for Nexora {
                                 .map(|timestamp| relative_time(Some(std::time::UNIX_EPOCH + Duration::from_secs(timestamp))))
                                 .unwrap_or_else(|| "ещё не выполнялась".into());
                             ui.label(egui::RichText::new(format!("Обновления проверялись: {last_check}")).size(11.0).color(egui::Color32::from_rgb(135, 135, 137)));
-                            if ui.add_enabled(!self.update_check.running, egui::Button::new(format!("{} Проверить обновления", egui_phosphor::regular::ARROW_CLOCKWISE))).clicked() {
+                            if ui.add_enabled(!self.update_check.running, egui::Button::new("Проверить обновления")).clicked() {
                                 self.request_update_check(None);
                             }
-                            if ui.button(format!("{} Добавить приложение", egui_phosphor::regular::PLUS)).clicked() { self.add_dialog_open = true; }
+                            if ui.button("Добавить приложение").clicked() { self.add_dialog_open = true; }
                         });
                         if self.update_check.running {
                             let fraction = if self.update_check.total == 0 { 0.0 } else { self.update_check.completed as f32 / self.update_check.total as f32 };
@@ -8122,21 +9865,19 @@ impl eframe::App for Nexora {
                             ui.add_space(24.0);
                             ui.separator();
                             ui.add_space(10.0);
-                            let title = format!("Архивные записи (legacy, {} · сохранены без изменений)", archived.len());
-                            egui::CollapsingHeader::new(title)
-                                .id_salt("nexora_legacy_archive_entries")
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new("Это старые записи, оставшиеся только в ваших файлах настроек (их нет среди 16 карточек каталога Hub). Hub не переписывает их name, repo и binary и не использует их как карточки программ. Установка, сборка, обновление, запуск, создание ярлыков и удаление файлов из этих записей отключены.").size(12.0).color(egui::Color32::from_rgb(173, 172, 170))).wrap());
-                                    ui.add_space(8.0);
-                                    for entry in &archived {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(egui::RichText::new(&entry.name).strong().size(12.0).color(egui::Color32::from_rgb(215, 214, 210)));
-                                            ui.label(egui::RichText::new(format!("repo: {}", if entry.repo.is_empty() { "(не задан)" } else { &entry.repo })).size(11.5).color(egui::Color32::from_rgb(148, 150, 156)));
-                                            ui.label(egui::RichText::new("Архивная запись · установка и запуск отключены").size(11.0).color(egui::Color32::from_rgb(232, 184, 112)));
-                                        });
-                                    }
-                                });
+                            ui.label(egui::RichText::new(format!("Legacy / Archived records — прежние архивные записи ({})", archived.len())).size(15.0).strong().color(egui::Color32::from_rgb(232, 184, 112)));
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(egui::RichText::new("Эти старые записи остались только в ваших настройках (их нет среди 16 карточек каталога). Их исходные name, repo и binary сохранены и не переписываются; установка, сборка, запуск, ярлыки и удаление из них в Hub заблокированы.").size(11.8).color(egui::Color32::from_rgb(173, 172, 170))).wrap());
+                            ui.add_space(6.0);
+                            for entry in &archived {
+                                let target = archived_repo_target(&entry.name).unwrap_or("проверенный источник каталога");
+                                let old_repo_label = entry.name.replace(' ', "");
+                                let binary_label = if entry.binary.is_empty() { "(пусто — не задан)" } else { entry.binary.as_str() };
+                                let status_label = catalog_status_label(entry, false);
+                                let row_text = format!("{} · {} · binary: {} · переход репозитория: {} → {} · repo в настройках: {}", entry.name, status_label, binary_label, old_repo_label, target, if entry.repo.is_empty() { "(пусто)" } else { &entry.repo });
+                                ui.label(egui::RichText::new(row_text).size(12.0).color(egui::Color32::from_rgb(215, 214, 210)));
+                                ui.add_space(4.0);
+                            }
                         }
                     }
                     1 => self.workspace_page(ui),
@@ -10219,5 +11960,1045 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // ================= НОВЫЕ ТЕСТЫ (источник/канал, внешние копии, ярлыки XDG, Craft, legacy 10 имён) =================
+    // Существующие тесты выше не изменены.
+
+    fn sp_valid_candidate(studio_binary: &str, commit_hex_char: char, version: &str) -> super::SourceCandidate {
+        super::SourceCandidate {
+            source_label: "Проверенная ветка main официального репозитория".into(),
+            kind: super::CandidateKind::GitBranch,
+            channel: super::SourceChannel::Stable,
+            repo_url: super::STUDIO_REPO.into(),
+            branch: Some(super::STUDIO_BRANCH.into()),
+            version: Some(version.into()),
+            commit_sha: Some(commit_hex_char.to_string().repeat(40)),
+            ancestry: super::CommitAncestry::Descendant,
+            binary_name: studio_binary.to_string(),
+            ..super::SourceCandidate::default()
+        }
+    }
+
+    fn sp_local_git(dir: &std::path::Path, args: &[&str], date: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Nexora Test",
+                "-c",
+                "user.email=nexora-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(d) = date {
+            cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+        }
+        let out = cmd.output().expect("запуск локального git");
+        assert!(
+            out.status.success(),
+            "git {:?} завершился ошибкой: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn source_channel_prefs_default_stable_preview_only_explicit_and_stored_separate() {
+        let root = unique_temp_dir("source-channel-prefs");
+        let paths = test_paths(&root);
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+
+        let policy = super::default_source_policy(studio);
+        assert!(
+            policy.preview_branches.is_empty(),
+            "по умолчанию preview-ветки в проверенной политике карточки не сконфигурированы"
+        );
+        assert!(policy.stable_branches.iter().any(|b| b.as_str() == super::STUDIO_BRANCH));
+        assert!(policy
+            .repos
+            .iter()
+            .any(|r| super::same_source_repo(r, super::STUDIO_REPO)));
+        assert_eq!(policy.expected_binary, "kadrix-studio");
+
+        let prefs_default = super::SourceChannelPreferences::default();
+        assert!(!prefs_default.is_preview_enabled_for(studio, &policy));
+
+        // Даже явная запись в preview_apps не включает preview, если в политике источника нет preview-ветки.
+        let prefs_optin = super::SourceChannelPreferences {
+            preview_apps: vec!["NexoraStudio".to_string()],
+        };
+        assert!(!prefs_optin.is_preview_enabled_for(studio, &policy));
+
+        let mut configured_preview_policy = policy.clone();
+        configured_preview_policy.preview_branches = vec!["preview".to_string()];
+        assert!(
+            !prefs_default.is_preview_enabled_for(studio, &configured_preview_policy),
+            "при сконфигурированном preview-источнике preview остаётся ВЫКЛЮЧЕН до явного выбора пользователя"
+        );
+        assert!(prefs_optin.is_preview_enabled_for(studio, &configured_preview_policy));
+
+        // Архивная карточка не может получить preview.
+        let archived_app = AppEntry {
+            name: "NexoraRec".into(),
+            repo: String::new(),
+            binary: "legacy".into(),
+            availability: CatalogAvailability::SourceUnverified,
+        };
+        let mut archived_prefs = prefs_optin.clone();
+        archived_prefs.preview_apps.push("NexoraRec".into());
+        assert!(!archived_prefs.is_preview_enabled_for(&archived_app, &policy));
+
+        // Файл хранится отдельно в paths.config и не перезаписывает настройки Settings.
+        let file = super::source_channel_prefs_file(&paths.config);
+        assert!(file.starts_with(&paths.config));
+        prefs_optin.save(&file).unwrap();
+        let loaded = super::SourceChannelPreferences::load(&file);
+        assert_eq!(loaded, prefs_optin);
+        assert_eq!(
+            super::SourceChannelPreferences::load(&paths.config.join("missing-prefs.json")),
+            super::SourceChannelPreferences::default()
+        );
+
+        let settings_json = serde_json::to_value(Settings::default()).unwrap();
+        let keys: Vec<&str> = settings_json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|s| s.as_str())
+            .collect();
+        assert_eq!(keys.len(), 5, "Settings содержит ровно 5 полей");
+        assert!(!settings_json.to_string().contains("preview_apps"));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn source_selection_never_picks_preview_without_opt_in_or_by_date_or_downgrade() {
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+        let mut policy = super::default_source_policy(studio);
+        policy.preview_branches = vec!["preview".to_string()];
+
+        let base_sha = "1".repeat(40);
+        let baseline = super::InstalledBaseline {
+            origin: InstallOrigin::HubManaged,
+            hub_managed: true,
+            binary_found: true,
+            binary_path: Some(paths_binary_helper(studio)),
+            branch: Some(super::STUDIO_BRANCH.into()),
+            commit_sha: Some(base_sha.clone()),
+            version: Some("1.0.0".into()),
+            status_text: "managed Hub".into(),
+            ..super::InstalledBaseline::default()
+        };
+
+        let mut preview_cand = sp_valid_candidate(&policy.expected_binary, '3', "1.3.0");
+        preview_cand.source_label = "Ветка preview".into();
+        preview_cand.channel = super::SourceChannel::Preview;
+        preview_cand.branch = Some("preview".into());
+        preview_cand.version = Some("5.0.0".into()); // более высокая цифра версии, но preview!
+        preview_cand.date_text = Some("2099-12-31".into());
+
+        // 1. Без явного opt-in кандидат preview отклоняется.
+        let err = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            std::slice::from_ref(&preview_cand),
+            &baseline,
+        )
+        .expect_err("preview без явного согласия пользователя не выбирается");
+        assert_eq!(err.kind, super::SourceConflictKind::PreviewNotAllowed);
+
+        // 2. Preview-ветка, поданная с меткой Stable, тоже отклоняется.
+        let mut disguised = preview_cand.clone();
+        disguised.channel = super::SourceChannel::Stable;
+        assert_eq!(
+            super::verify_candidate_trusted(&policy, &disguised, true)
+                .unwrap_err()
+                .kind,
+            super::SourceConflictKind::PreviewNotAllowed
+        );
+
+        // 3. Несконфигурированная dev-ветка не разрешена даже с preview_opt_in=true.
+        let mut dev_cand = preview_cand.clone();
+        dev_cand.branch = Some("dev".into());
+        dev_cand.source_label = "dev ветка".into();
+        assert_eq!(
+            super::verify_candidate_trusted(&policy, &dev_cand, true)
+                .unwrap_err()
+                .kind,
+            super::SourceConflictKind::PreviewNotAllowed
+        );
+
+        // 4. Стабильный кандидат с более старой датой (2001 против 2099) выигрывает у preview и никогда не становится Preview.
+        let mut stable_cand = sp_valid_candidate(&policy.expected_binary, '2', "1.1.0");
+        stable_cand.source_label = "main (Stable, старая дата 2001)".into();
+        stable_cand.date_text = Some("2001-01-01".into());
+
+        let plan_off = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            std::slice::from_ref(&stable_cand),
+            &baseline,
+        )
+        .expect("стабильный кандидат из канонического репозитория и ветки main проходит проверку");
+        assert_eq!(plan_off.channel, super::SourceChannel::Stable);
+        assert_eq!(plan_off.version.as_deref(), Some("1.1.0"));
+        assert_eq!(plan_off.branch.as_deref(), Some(super::STUDIO_BRANCH));
+        assert_eq!(plan_off.action, super::SourcePlanAction::Update);
+        assert!(plan_off.requires_explicit_user_install);
+        assert!(plan_off.target.contains("Bin/"));
+        assert!(plan_off.target.contains(&policy.expected_binary));
+        let plan_text = super::source_plan_display_text(&plan_off);
+        assert!(plan_text.contains("Stable"));
+        assert!(plan_text.contains(&policy.expected_binary));
+        assert!(plan_text.contains("Цель установки"));
+
+        let plan_both_optin = super::select_source_plan(
+            studio,
+            &policy,
+            true,
+            &[preview_cand.clone(), stable_cand.clone()],
+            &baseline,
+        )
+        .expect("при включённом preview стабильный кандидат остаётся приоритетным");
+        assert_eq!(plan_both_optin.channel, super::SourceChannel::Stable);
+        assert_eq!(plan_both_optin.version.as_deref(), Some("1.1.0"));
+
+        // 5. Явный opt-in позволяет preview только когда стабильного нового кандидата среди переданных нет, и метка остаётся Preview.
+        let plan_preview_optin = super::select_source_plan(
+            studio,
+            &policy,
+            true,
+            std::slice::from_ref(&preview_cand),
+            &baseline,
+        )
+        .expect("preview кандидат из сконфигурированной preview-ветки допустим только при явном opt-in");
+        assert_eq!(plan_preview_optin.channel, super::SourceChannel::Preview);
+        assert!(plan_preview_optin.requires_explicit_user_install);
+
+        // 6. Prerelease-тег не выбирается как стабильный релиз.
+        let mut pre_tag = preview_cand.clone();
+        pre_tag.kind = super::CandidateKind::GitTagRelease;
+        pre_tag.channel = super::SourceChannel::Stable;
+        pre_tag.branch = None;
+        pre_tag.tag = Some("v2.0.0-rc1".into());
+        pre_tag.version = Some("2.0.0-rc1".into());
+        pre_tag.commit_sha = Some("5".repeat(40));
+        assert!(super::verify_candidate_trusted(&policy, &pre_tag, true).is_err());
+
+        // 7. Два одинаково новых разных коммита с одной версией дают Ambiguous (не выбор по дате!).
+        let mut alt_commit = stable_cand.clone();
+        alt_commit.source_label = "другой коммит той же версии 1.1.0".into();
+        alt_commit.commit_sha = Some("4".repeat(40));
+        alt_commit.date_text = Some("2098-06-06".into());
+        let amb_err = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            &[stable_cand.clone(), alt_commit],
+            &baseline,
+        )
+        .expect_err("равнозначные разные коммиты одной версии не выбираются молча по дате");
+        assert_eq!(amb_err.kind, super::SourceConflictKind::Ambiguous);
+
+        // 8. Downgrade и «не новее» блокируются.
+        let mut ver_only_base = baseline.clone();
+        ver_only_base.commit_sha = None;
+        ver_only_base.branch = None;
+        ver_only_base.version = Some("2.0.0".into());
+        let mut down_cand = stable_cand.clone();
+        down_cand.version = Some("1.9.0".into());
+        assert_eq!(
+            super::select_source_plan(
+                studio,
+                &policy,
+                false,
+                std::slice::from_ref(&down_cand),
+                &ver_only_base,
+            )
+            .unwrap_err()
+            .kind,
+            super::SourceConflictKind::DowngradeRejected
+        );
+        let mut same_cand = down_cand.clone();
+        same_cand.version = Some("2.0.0".into());
+        assert_eq!(
+            super::select_source_plan(
+                studio,
+                &policy,
+                false,
+                std::slice::from_ref(&same_cand),
+                &ver_only_base,
+            )
+            .unwrap_err()
+            .kind,
+            super::SourceConflictKind::NotNewer
+        );
+    }
+
+    fn paths_binary_helper(app: &AppEntry) -> std::path::PathBuf {
+        std::path::PathBuf::from("/nonexistent-test-hub-bin").join(&app.binary)
+    }
+
+    #[test]
+    fn source_trust_rejects_forks_pr_wrong_binary_bad_sha_and_never_falls_back() {
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+        let policy = super::default_source_policy(studio);
+        let baseline_none = super::InstalledBaseline {
+            origin: InstallOrigin::None,
+            hub_managed: false,
+            ..super::InstalledBaseline::default()
+        };
+        let good = sp_valid_candidate(&policy.expected_binary, '2', "1.0.0");
+
+        let fresh_plan = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            std::slice::from_ref(&good),
+            &baseline_none,
+        )
+        .expect("чистая установка проверенного источника разрешена");
+        assert_eq!(fresh_plan.action, super::SourcePlanAction::Install);
+
+        let mut cases: Vec<(&str, super::SourceCandidate)> = Vec::new();
+
+        let mut fork = good.clone();
+        fork.source_label = "форк чужого пользователя".into();
+        fork.repo_url = "https://github.com/someone-else/KadrixStudio.git".into();
+        cases.push(("форк", fork));
+
+        let mut lookalike_host = good.clone();
+        lookalike_host.repo_url = "https://github.com.evil.example/loukiz123-maker/Nexora.git".into();
+        cases.push(("похожий домен github.com.evil.example", lookalike_host));
+
+        let mut pr_branch = good.clone();
+        pr_branch.branch = Some("refs/pull/12/head".into());
+        cases.push(("PR ref", pr_branch));
+
+        let mut pr_named = good.clone();
+        pr_named.branch = Some("pr-42".into());
+        cases.push(("pr-42 ветка", pr_named));
+
+        let mut arena_branch = good.clone();
+        arena_branch.branch = Some("arena/test-branch".into());
+        cases.push(("arena-ветка как stable", arena_branch));
+
+        let mut wrong_bin = good.clone();
+        wrong_bin.binary_name = "other-program".into();
+        cases.push(("чужой бинарник", wrong_bin));
+
+        let mut no_commit = good.clone();
+        no_commit.commit_sha = None;
+        cases.push(("без commit SHA", no_commit));
+
+        let mut short_sha = good.clone();
+        short_sha.commit_sha = Some("abc123".into());
+        cases.push(("короткий commit SHA", short_sha));
+
+        for (label, bad_cand) in cases {
+            let err_single = super::select_source_plan(
+                studio,
+                &policy,
+                false,
+                std::slice::from_ref(&bad_cand),
+                &baseline_none,
+            )
+            .expect_err("непроверенный кандидат должен быть отклонён");
+            assert_eq!(
+                err_single.kind,
+                super::SourceConflictKind::UntrustedSource,
+                "тип ошибки для {label}: {}",
+                err_single.explanation
+            );
+            // Даже если рядом положили валидного кандидата — никакого молчаливого fallback после обнаружения чужого источника.
+            let err_mixed = super::select_source_plan(
+                studio,
+                &policy,
+                false,
+                &[bad_cand, good.clone()],
+                &baseline_none,
+            )
+            .expect_err("чужой источник рядом с проверенным должен останавливать план без fallback");
+            assert_eq!(err_mixed.kind, super::SourceConflictKind::UntrustedSource);
+        }
+
+        // Ссылка в policy строится строго на каноническом URL (source_git_repo), а карточка с подменённым repo — SourceUnverified.
+        let mut tampered = studio.clone();
+        tampered.repo = "https://github.com/evil/fork.git".into();
+        tampered.availability = CatalogAvailability::Available;
+        assert_eq!(
+            super::catalog_availability(&tampered),
+            CatalogAvailability::SourceUnverified
+        );
+        assert!(!super::catalog_install_enabled(&tampered));
+        assert!(super::card_source_plan_preview(
+            &tampered,
+            &test_paths(&std::path::PathBuf::from("/nonexistent-card-plan")),
+            InstallOrigin::None,
+            None,
+            &super::SourceChannelPreferences::default(),
+        )
+        .is_err());
+
+        // Закреплённые файлы релизов: проверка ТОЧНОГО URL и SHA-256 (не по префиксу домена/папки).
+        if cfg!(target_arch = "x86_64") {
+            let grab = entry_of(&apps, "NexoraGrab");
+            let gpol = super::default_source_policy(grab);
+            let (url, sha) = super::binary_release_download(grab).expect("на x86_64 закреплённый бинарник Grab");
+            assert_eq!(url, super::GRAB_RELEASE_URL);
+            assert_eq!(sha, super::GRAB_RELEASE_SHA256);
+            let tag = super::tag_from_download_url(url).unwrap();
+            let ver = super::extract_version_from_tag(&tag).unwrap();
+            let rc = super::SourceCandidate {
+                source_label: "Официальный бинарный релиз Grab".into(),
+                kind: super::CandidateKind::BinaryReleaseFile,
+                channel: super::SourceChannel::Stable,
+                download_url: url.to_string(),
+                sha256: Some(sha.to_string()),
+                tag: Some(tag.clone()),
+                version: Some(ver.clone()),
+                binary_name: gpol.expected_binary.clone(),
+                date_text: Some("1999-01-01".into()),
+                ..super::SourceCandidate::default()
+            };
+            assert!(
+                super::verify_candidate_trusted(&gpol, &rc, false).is_ok(),
+                "закреплённый URL и его настоящий SHA-256 проходят проверку"
+            );
+
+            let mut bad_sha = rc.clone();
+            bad_sha.sha256 = Some("0".repeat(64));
+            assert_eq!(
+                super::verify_candidate_trusted(&gpol, &bad_sha, false)
+                    .unwrap_err()
+                    .kind,
+                super::SourceConflictKind::UntrustedSource
+            );
+
+            let mut prefix_url = rc.clone();
+            prefix_url.download_url = format!("{url}-evil-suffix");
+            assert!(super::verify_candidate_trusted(&gpol, &prefix_url, false).is_err());
+
+            let mut other_tag = rc.clone();
+            other_tag.tag = Some("v9.9.9".into());
+            assert!(super::verify_candidate_trusted(&gpol, &other_tag, false).is_err());
+
+            let mut pre_rel = rc.clone();
+            pre_rel.tag = Some("v0.2.0-rc1".into());
+            pre_rel.version = Some("0.2.0-rc1".into());
+            assert!(super::verify_candidate_trusted(&gpol, &pre_rel, false).is_err());
+        }
+
+        // Официальный .flatpak файл релиза — точный Flatpak ID + точный URL + точный SHA-256.
+        if let Some((fp_url, fp_sha)) = super::flatpak_download(entry_of(&apps, "WordCraft")) {
+            let word = entry_of(&apps, "WordCraft");
+            let wpol = super::default_source_policy(word);
+            let tag = super::tag_from_download_url(fp_url).unwrap_or_else(|| "release".into());
+            let ver = super::extract_version_from_tag(&tag);
+            if ver.is_some() {
+                let fc = super::SourceCandidate {
+                    source_label: "Официальный .flatpak релиз WordCraft".into(),
+                    kind: super::CandidateKind::FlatpakReleaseFile,
+                    channel: super::SourceChannel::Stable,
+                    download_url: fp_url.to_string(),
+                    sha256: Some(fp_sha.to_string()),
+                    flatpak_id: super::external_flatpak_id(word).map(str::to_string),
+                    tag: Some(tag.clone()),
+                    version: ver.clone(),
+                    binary_name: wpol.expected_binary.clone(),
+                    ..super::SourceCandidate::default()
+                };
+                assert!(super::verify_candidate_trusted(&wpol, &fc, false).is_ok());
+                let mut wrong_id = fc.clone();
+                wrong_id.flatpak_id = Some("com.example.unofficial".into());
+                assert!(super::verify_candidate_trusted(&wpol, &wrong_id, false).is_err());
+                let mut wrong_flat_sha = fc;
+                wrong_flat_sha.sha256 = Some("a".repeat(64));
+                assert!(super::verify_candidate_trusted(&wpol, &wrong_flat_sha, false).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn external_copies_not_hub_install_and_hub_managed_install_is_explicit_action() {
+        let root = unique_temp_dir("external-origin-plan");
+        let paths = test_paths(&root.join("hub-data"));
+        let home = root.join("home");
+        let local_bin = home.join(".local/bin");
+        let usr_bin = root.join("usr/bin");
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+        let empty_fp: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        // Файл вне Bin/ (~/.local/bin) — внешний: не установлен Hub, не получает ветку main, коммит или «Установлено».
+        let ext_path = local_bin.join(&studio.binary);
+        write_test_executable(&ext_path, b"#!/bin/sh\necho 99.99.99\n");
+
+        let (origin, origin_path) =
+            super::classify_install_origin(studio, &paths, &empty_fp, false, &local_bin, &usr_bin);
+        assert_eq!(origin, InstallOrigin::External);
+        assert_eq!(origin_path.as_deref(), Some(ext_path.as_path()));
+
+        let baseline = super::assess_installed_baseline(
+            studio,
+            &paths,
+            &empty_fp,
+            false,
+            &local_bin,
+            &usr_bin,
+            None,
+        );
+        assert_eq!(baseline.origin, InstallOrigin::External);
+        assert!(!baseline.hub_managed, "внешняя копия НЕ управляется Hub");
+        assert!(baseline.version.is_none());
+        assert!(baseline.branch.is_none(), "внешнему файлу не приписывается ветка");
+        assert!(baseline.commit_sha.is_none(), "внешнему файлу не приписывается коммит");
+        assert!(baseline.status_text.contains("не ставился Hub"));
+        let base_summary = super::baseline_summary_text(&baseline);
+        assert!(base_summary.contains("не присваивается"));
+
+        let status_label = super::installation_status_label(studio, InstallOrigin::External);
+        assert_eq!(status_label, "Внешняя копия · источник не проверен");
+        assert!(!status_label.contains("Установлено"));
+        assert!(!status_label.contains("main"));
+
+        let card_model = super::programs_card_model(studio, &super::AppState {
+            origin: InstallOrigin::External,
+            origin_path: Some(ext_path.clone()),
+            external_path: Some(ext_path.clone()),
+            ..super::AppState::default()
+        });
+        assert_eq!(
+            card_model.status_text, "Внешняя копия · источник не проверен",
+            "статус текстовой карточки для External не говорит «Установлено»"
+        );
+        assert!(!card_model.shows_image_icon, "карточки Программ — строго без иконок-картинок");
+        for entry in &apps {
+            let m = super::programs_card_model(entry, &super::AppState::default());
+            assert!(!m.shows_image_icon, "ни одна из 16 карточек не рисует иконку: {}", entry.name);
+            assert!(super::installation_status_label(entry, InstallOrigin::HubManaged)
+                .contains("Установлено") == (super::catalog_availability(entry) == CatalogAvailability::Available));
+        }
+
+        // План на фоне внешней копии — отдельное действие «установка управляемой копии Hub», НЕ обычное обновление.
+        let good = sp_valid_candidate(&studio.binary, '2', "1.0.0");
+        let plan = super::select_source_plan(
+            studio,
+            &super::default_source_policy(studio),
+            false,
+            std::slice::from_ref(&good),
+            &baseline,
+        )
+        .expect("установка управляемой копии Hub поверх фона внешней копии допускается в отдельную папку Bin/");
+        assert_eq!(plan.action, super::SourcePlanAction::HubManagedInstall);
+        assert!(plan.reason.to_lowercase().contains("внешн"));
+        assert!(!super::install_action_is_update(InstallOrigin::External, studio));
+        assert!(super::install_action_is_update(InstallOrigin::HubManaged, studio));
+        assert!(!plan.target.is_empty());
+
+        // Поверх чистого (ничего не установлено) — действие Install.
+        let none_baseline = super::InstalledBaseline {
+            origin: InstallOrigin::None,
+            hub_managed: false,
+            ..super::InstalledBaseline::default()
+        };
+        let clean_plan = super::select_source_plan(
+            studio,
+            &super::default_source_policy(studio),
+            false,
+            std::slice::from_ref(&good),
+            &none_baseline,
+        )
+        .unwrap();
+        assert_eq!(clean_plan.action, super::SourcePlanAction::Install);
+
+        // Внешний файл `/usr/bin/obs` (или `usr_bin/<binary>` карточки Flatpak OBS) при пустом списке установленных Flatpak ID — это External, а не Flatpak-установка карточки.
+        let obs = entry_of(&apps, "OBS Studio");
+        let obs_ext = usr_bin.join(&obs.binary);
+        write_test_executable(&obs_ext, b"#!/bin/sh\necho obs\n");
+        let (obs_origin, _) =
+            super::classify_install_origin(obs, &paths, &empty_fp, false, &local_bin, &usr_bin);
+        assert_eq!(obs_origin, InstallOrigin::External);
+        assert!(!super::installation_status_label(obs, obs_origin).contains("Установлено"));
+        assert!(super::job_guard_reason(&Job::Remove(obs.clone())).is_some());
+
+        let mut installed_fp = std::collections::HashSet::new();
+        installed_fp.insert(super::external_flatpak_id(obs).unwrap().to_string());
+        let (fp_origin, _) =
+            super::classify_install_origin(obs, &paths, &installed_fp, false, &local_bin, &usr_bin);
+        assert_eq!(fp_origin, InstallOrigin::Flatpak);
+        assert_eq!(
+            super::installation_status_label(obs, InstallOrigin::Flatpak),
+            "Установлено · официальный Flatpak"
+        );
+
+        // Удаление через Hub в job_guard_reason запрещено для всех external-пакетных карточек, но разрешено для Studio.
+        for pkg in apps.iter().filter(|a| super::is_external_catalog_app(a)) {
+            assert!(
+                super::job_guard_reason(&Job::Remove(pkg.clone())).is_some(),
+                "удаление через Hub пакетной карточки {} заблокировано",
+                pkg.name
+            );
+        }
+        assert!(super::job_guard_reason(&Job::Remove(studio.clone())).is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn git_commit_relation_uses_ancestry_not_timestamps_and_blocks_diverged() {
+        let root = unique_temp_dir("git-ancestry-not-date");
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        sp_local_git(&repo, &["init"], None);
+        sp_local_git(&repo, &["checkout", "-B", "main"], None);
+
+        fs::write(repo.join("Cargo.toml"), b"[package]\nname = \"probe\"\nversion = \"1.0.0\"\n").unwrap();
+        sp_local_git(
+            &repo,
+            &["add", "Cargo.toml"],
+            None,
+        );
+        sp_local_git(
+            &repo,
+            &["commit", "-m", "base commit with future timestamp"],
+            Some("2099-01-01T12:00:00+00:00"),
+        );
+        let sha_old = sp_local_git(&repo, &["rev-parse", "HEAD"], None);
+
+        fs::write(repo.join("Cargo.toml"), b"[package]\nname = \"probe\"\nversion = \"1.1.0\"\n").unwrap();
+        sp_local_git(&repo, &["add", "Cargo.toml"], None);
+        sp_local_git(
+            &repo,
+            &["commit", "-m", "child commit with very old timestamp"],
+            Some("2001-01-01T12:00:00+00:00"),
+        );
+        let sha_child = sp_local_git(&repo, &["rev-parse", "HEAD"], None);
+
+        // Разошедшаяся ветка от базового коммита с датой из далёкого будущего (2200).
+        sp_local_git(&repo, &["checkout", "-b", "side", &sha_old], None);
+        fs::write(repo.join("side.txt"), b"side branch\n").unwrap();
+        sp_local_git(&repo, &["add", "side.txt"], None);
+        sp_local_git(
+            &repo,
+            &["commit", "-m", "diverged commit dated year 2200"],
+            Some("2200-01-01T12:00:00+00:00"),
+        );
+        let sha_div = sp_local_git(&repo, &["rev-parse", "HEAD"], None);
+
+        // Проверяем, что даты действительно инвертированы (у родителя timestamp НАМНОГО больше, чем у ребёнка).
+        let ts_parent = super::git_commit_unix_timestamp(&repo, &sha_old).unwrap();
+        let ts_child = super::git_commit_unix_timestamp(&repo, &sha_child).unwrap();
+        assert!(
+            ts_parent > ts_child,
+            "подготовлены коммиты с обратным порядком дат: родитель {ts_parent} > потомок {ts_child}"
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_old, &sha_child),
+            super::CommitAncestry::Descendant,
+            "потомок определяется цепочкой предков (git merge-base), а не датой коммита"
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_child, &sha_old),
+            super::CommitAncestry::Ancestor,
+            "родитель коммит является более старым (Ancestor), хотя его timestamp новее"
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_old, &sha_old),
+            super::CommitAncestry::SameCommit
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_old, &sha_div),
+            super::CommitAncestry::Diverged,
+            "разошедшаяся ветка с датой 2200 — это Diverged, а не Descendant по дате"
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_old, "bad-sha"),
+            super::CommitAncestry::Unknown
+        );
+        assert_eq!(
+            super::git_commit_relation(&repo, &sha_old, &"d".repeat(40)),
+            super::CommitAncestry::Unknown,
+            "несуществующий объект Git не считается новее"
+        );
+
+        // Интеграция реальной проверки ancestry с планом: потомок (с датой 2001) обновляет, Diverged — блокируется.
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+        let policy = super::default_source_policy(studio);
+        let baseline = super::InstalledBaseline {
+            origin: InstallOrigin::HubManaged,
+            hub_managed: true,
+            commit_sha: Some(sha_old.clone()),
+            version: Some("1.0.0".into()),
+            ..super::InstalledBaseline::default()
+        };
+        let mut cand_child = sp_valid_candidate(&policy.expected_binary, '2', "1.1.0");
+        cand_child.commit_sha = Some(sha_child.clone());
+        cand_child.ancestry = super::git_commit_relation(&repo, &sha_old, &sha_child);
+        cand_child.version = None; // версии нет в списке — хватает проверенной цепочки коммитов!
+        let p = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            std::slice::from_ref(&cand_child),
+            &baseline,
+        )
+        .expect("проверенный потомок установленного коммита выбирается независимо от отсутствия version и старой даты");
+        assert_eq!(p.commit_sha.as_deref(), Some(sha_child.as_str()));
+        assert_eq!(p.action, super::SourcePlanAction::Update);
+
+        let mut cand_div = sp_valid_candidate(&policy.expected_binary, '3', "99.0.0");
+        cand_div.commit_sha = Some(sha_div.clone());
+        cand_div.ancestry = super::git_commit_relation(&repo, &sha_old, &sha_div);
+        cand_div.date_text = Some("2200-01-01".into());
+        let err_div = super::select_source_plan(
+            studio,
+            &policy,
+            false,
+            std::slice::from_ref(&cand_div),
+            &baseline,
+        )
+        .expect_err("разошедшийся коммит с версией 99.0.0 и датой 2200 НЕ ставится поверх установленного");
+        assert_eq!(err_div.kind, super::SourceConflictKind::UnrelatedHistory);
+
+        // Сам git_commit_relation не делает сетевых запросов: папка без .git просто даёт Unknown для чужих SHA.
+        let non_git = root.join("plain-folder");
+        fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(
+            super::git_commit_relation(&non_git, &sha_old, &sha_child),
+            super::CommitAncestry::Unknown
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn shortcut_xdg_paths_markers_symlinks_and_removal_boundaries() {
+        let root = unique_temp_dir("shortcut-xdg-boundaries");
+        let paths = test_paths(&root.join("hub-data"));
+        let home = root.join("home");
+        let xdg = root.join("xdg-data");
+        fs::create_dir_all(&home).unwrap();
+
+        let apps = Settings::default().apps;
+        let studio = entry_of(&apps, "NexoraStudio");
+
+        // 1. Чистая функция путей: ничего не создаёт на диске и никогда не уходит в /usr/share.
+        let clean_home = root.join("nonexistent-home");
+        let clean_xdg = root.join("nonexistent-xdg");
+        assert!(!clean_home.exists() && !clean_xdg.exists());
+        let pure_loc = super::shortcut_locations_xdg(&clean_home, Some(&clean_xdg), studio);
+        let stem = "nexora-studio";
+        assert_eq!(
+            pure_loc,
+            super::shortcut_locations_xdg(&clean_home, Some(&clean_xdg), studio)
+        );
+        assert_eq!(pure_loc.0.file_name().unwrap().to_string_lossy(), format!("{stem}.desktop"));
+        assert_eq!(
+            pure_loc.1.file_name().unwrap().to_string_lossy(),
+            format!("{stem}.png")
+        );
+        assert!(!pure_loc.0.to_string_lossy().starts_with("/usr/share"));
+        assert!(!clean_xdg.exists(), "чистая функция путей не создаёт папки XDG");
+
+        let sys_loc = super::shortcut_locations_xdg(&home, Some(std::path::Path::new("/usr/share")), studio);
+        assert_eq!(
+            sys_loc,
+            (
+                home.join(".local/share/applications").join(format!("{stem}.desktop")),
+                home.join(".local/share/icons/nexora-hub").join(format!("{stem}.png")),
+            ),
+            "data_home = /usr/share не принимается — пути идут в ~/.local/share пользователя"
+        );
+
+        let (data_arg, loc) = if super::is_user_local_data_dir(&xdg) {
+            (Some(xdg.as_path()), super::shortcut_locations_xdg(&home, Some(&xdg), studio))
+        } else {
+            (None, super::shortcut_locations_xdg(&home, None, studio))
+        };
+        let applications_dir = loc.0.parent().unwrap().to_path_buf();
+
+        // Внешний файл в ~/.local/bin и внешний профиль — сентинелы, которые Hub не имеет права трогать.
+        let ext_bin = home.join(".local/bin").join(&studio.binary);
+        write_test_executable(&ext_bin, b"#!/bin/sh\necho external\n");
+        let obs_profile_file = home.join(".config/obs-studio/basic/profiles/Untitled/basic.ini");
+        fs::create_dir_all(obs_profile_file.parent().unwrap()).unwrap();
+        fs::write(&obs_profile_file, b"[General]\nName=Untitled\n").unwrap();
+
+        // 2. При наличии только внешней копии (в Bin/ пусто) ярлык Hub НЕ создаётся.
+        assert!(super::create_shortcut_with_home(studio, &paths, &home, data_arg).is_err());
+        assert!(!loc.0.exists());
+        assert!(ext_bin.is_file());
+
+        // 3. Кладём управляемый бинарник в Bin/, но на месте цели лежит немаркированный чужой .desktop — не перезаписываем.
+        let hub_bin = paths.binary(studio);
+        write_test_executable(&hub_bin, b"#!/bin/sh\necho hub-managed\n");
+        fs::create_dir_all(&applications_dir).unwrap();
+        let unmarked_content = "[Desktop Entry]\nType=Application\nName=Someone Else Kadrix\nExec=/usr/bin/other\n";
+        fs::write(&loc.0, unmarked_content).unwrap();
+        assert!(super::create_shortcut_with_home(studio, &paths, &home, data_arg).is_err());
+        assert_eq!(fs::read_to_string(&loc.0).unwrap(), unmarked_content);
+        assert!(!loc.1.exists(), "при отказе из-за чужого ярлыка иконка Hub тоже не пишется");
+        super::remove_shortcut_in_xdg(studio, &home, data_arg).unwrap();
+        assert!(
+            loc.0.exists() && fs::read_to_string(&loc.0).unwrap() == unmarked_content,
+            "удаление Hub не удаляет немаркированный .desktop"
+        );
+
+        // Убираем временный незаписанный Hub-файл сами в тесте и создаём другие чужие файлы, которые должны пережить все операции Hub.
+        fs::remove_file(&loc.0).unwrap();
+        let foreign_package_desktop = applications_dir.join("kadrix-studio.desktop");
+        fs::write(&foreign_package_desktop, "[Desktop Entry]\nName=Official Package Shortcut\n").unwrap();
+
+        // 4. Явное создание ярлыка для управляемого бинарника в Bin/: правильный путь, метка, Exec на Bin/, собственная иконка.
+        super::create_shortcut_with_home(studio, &paths, &home, data_arg).unwrap();
+        assert!(loc.0.is_file());
+        let body = fs::read_to_string(&loc.0).unwrap();
+        assert!(body.lines().any(|l| l == "X-Nexora-Card=NexoraStudio"));
+        assert!(body.contains(&format!("Exec=\"{}\"", hub_bin.display())) || body.contains(&hub_bin.display().to_string()));
+        assert!(loc.1.to_string_lossy().contains("icons/nexora-hub"));
+        assert_eq!(
+            fs::read(&loc.1).unwrap(),
+            super::bundled_icon_bytes(studio).unwrap().to_vec(),
+            "иконка ярлыка — собственный значок программы из bundled_icon_bytes, а не логотип Hub"
+        );
+
+        // Идемпотентность: повторный вызов не создаёт дубли .desktop.
+        super::create_shortcut_with_home(studio, &paths, &home, data_arg).unwrap();
+        assert_eq!(
+            fs::read_dir(&applications_dir)
+                .unwrap()
+                .filter(|e| e.as_ref().map(|x| x.path().extension().map(|s| s == "desktop").unwrap_or(false)).unwrap_or(false))
+                .count(),
+            2,
+            "в applications лежат только наш единственный ярлык Hub и один чужой пакетный ярлык"
+        );
+        assert_eq!(
+            fs::read_to_string(&loc.0).unwrap(),
+            body,
+            "повторное создание ярлыка даёт то же содержимое"
+        );
+
+        // 5. Удаление Hub ярлыка удаляет только ярлык и иконку Hub, не трогая бинарник в Bin/, внешний бинарник, чужие .desktop и профиль OBS.
+        super::remove_shortcut_in_xdg(studio, &home, data_arg).unwrap();
+        assert!(!loc.0.exists());
+        assert!(!loc.1.exists());
+        assert!(foreign_package_desktop.is_file());
+        assert!(hub_bin.is_file(), "удаление ярлыка не удаляет бинарник");
+        assert!(ext_bin.is_file(), "внешний бинарник в ~/.local/bin не тронут");
+        assert!(obs_profile_file.is_file(), "профиль OBS не тронут");
+
+        // 6. На unix: симлинки на пути .desktop Hub не удаляются и не перезаписываются, цель симлинка в целости.
+        #[cfg(unix)]
+        {
+            let victim = home.join("external-shortcut-target.desktop");
+            fs::write(&victim, b"[Desktop Entry]\nName=Victim Outside Hub\n").unwrap();
+            std::os::unix::fs::symlink(&victim, &loc.0).unwrap();
+            assert!(super::create_shortcut_with_home(studio, &paths, &home, data_arg).is_err());
+            super::remove_shortcut_in_xdg(studio, &home, data_arg).unwrap();
+            assert!(
+                fs::symlink_metadata(&loc.0).unwrap().file_type().is_symlink(),
+                "симлинк на месте ярлыка не удаляется"
+            );
+            assert!(victim.is_file());
+            fs::remove_file(&loc.0).unwrap();
+        }
+
+        // 7. remove_hub_owned_files_in убирает бинарник из Bin/, но НЕ удаляет внешний файл, исходники Apps/ и OBS.
+        let source_marker = paths.app(studio).join("src").join("main.rs");
+        fs::create_dir_all(source_marker.parent().unwrap()).unwrap();
+        fs::write(&source_marker, b"fn main() {}\n").unwrap();
+        assert!(super::remove_hub_owned_files_in(studio, &paths, &home).is_ok());
+        assert!(!hub_bin.exists(), "управляемый файл в Bin/ удалён");
+        assert!(ext_bin.exists(), "внешний бинарник в ~/.local/bin остаётся нетронутым");
+        assert!(source_marker.exists(), "исходники в Apps/ не удаляются");
+        assert!(obs_profile_file.exists(), "профили OBS никогда не удаляются");
+
+        // 8. Для пакетных карточек (Flatpak/системные) create_shortcut_with_home и remove_hub_owned_files_in отказывают.
+        let obs = entry_of(&apps, "OBS Studio");
+        assert!(super::create_shortcut_with_home(obs, &paths, &home, data_arg).is_err());
+        assert!(super::remove_hub_owned_files_in(obs, &paths, &home).is_err());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn craft_files_linked_only_by_folder_never_by_extension_case_or_name() {
+        let root = unique_temp_dir("craft-folder-only-main");
+        let docs = root.join("Documents");
+        let data_local = root.join("local-share");
+        let craft_root = super::craft_projects::craft_projects_root(Some(&docs), &data_local);
+        assert_eq!(
+            craft_root,
+            docs.join("Nexora").join("Craft Projects"),
+            "корень Craft Projects — строго <Documents>/Nexora/Craft Projects"
+        );
+        assert!(!craft_root.exists());
+
+        let mut reg = super::craft_projects::CraftFolderRegistry::default();
+        let link = |r: &super::craft_projects::CraftFolderRegistry, p: &std::path::Path| {
+            super::craft_projects::craft_app_for_file(p, &craft_root, r)
+        };
+
+        // 1. Вне папок — ни расширение (даже в верхнем регистре), ни подстроки в имени файла не привязывают.
+        for rel in [
+            "Downloads/договор.DOCX",
+            "Downloads/таблица.CSV",
+            "Downloads/слайды.PPTX",
+            "Downloads/модель.deckcraft",
+            "Downloads/страница.PDF",
+            "Projects/wordcraft-notes/мой-wordcraft-черновик.docx",
+            "Projects/pdfcraft/рисунок.pdf",
+        ] {
+            assert_eq!(
+                link(&reg, &root.join(rel)),
+                None,
+                "вне папок Craft/реестра путь не привязывается: {rel}"
+            );
+        }
+        // Файл прямо в корне Craft Projects (не в подпапке приложения) и сама папка подпапки — тоже не привязаны.
+        assert_eq!(link(&reg, &craft_root.join("Отчёт.DOCX")), None);
+        assert_eq!(link(&reg, &craft_root.join("Таблица.CSV")), None);
+        assert_eq!(link(&reg, &craft_root.join("WordCraft")), None);
+        assert_eq!(link(&reg, &craft_root), None);
+        assert_eq!(link(&reg, &craft_root.join("WordCraft-sibling/x.docx")), None);
+        assert_eq!(link(&reg, &craft_root.join("WordCraft/../escaped.docx")), None);
+        assert!(!craft_root.exists(), "проверка привязки файлов не создаёт папки");
+
+        // 2. Строго ВНУТРИ 4 подпапок — привязка идёт к программе этой папки независимо от расширения файла.
+        assert_eq!(
+            link(&reg, &craft_root.join("WordCraft/таблицы/мой.CSV")),
+            Some("WordCraft")
+        );
+        assert_eq!(
+            link(&reg, &craft_root.join("PdfCraft/просто-имя-wordcraft.DOCX")),
+            Some("PdfCraft")
+        );
+        assert_eq!(
+            link(&reg, &craft_root.join("GridCraft/документ.pdf")),
+            Some("GridCraft")
+        );
+        assert_eq!(
+            link(&reg, &craft_root.join("DeckCraft/текст.odt")),
+            Some("DeckCraft")
+        );
+
+        // 3. Явно зарегистрированные папки — привязка внутри них, самая вложенная выигрывает.
+        let folder_a = root.join("UserWorkFiles");
+        let folder_b = folder_a.join("Sheets");
+        reg.register("WordCraft", &folder_a).unwrap();
+        assert!(!folder_a.exists(), "реестр не создаёт зарегистрированную папку");
+        reg.register("GridCraft", &folder_b).unwrap();
+
+        assert_eq!(link(&reg, &folder_a.join("любой.pdf")), Some("WordCraft"));
+        assert_eq!(link(&reg, &folder_b.join("текст.DOCX")), Some("GridCraft"));
+        assert_eq!(link(&reg, &root.join("UserWorkFilesExtra/a.pdf")), None);
+
+        // 4. Расширения — только справка диалога Open (без выдуманных расширений и без использования в привязке).
+        assert!(super::craft_projects::craft_extensions("WordCraft").contains(&"docx"));
+        assert!(!super::craft_projects::craft_extensions("PdfCraft").contains(&"pdfcraft"));
+        assert!(super::craft_projects::craft_extensions("DeckCraft").contains(&"deckcraft"));
+        assert!(link(&reg, &root.join("nowhere/file.pdf")).is_none());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn all_ten_legacy_names_kept_verbatim_and_blocked_and_settings_stay_16() {
+        let defaults = Settings::default().apps;
+        assert_eq!(defaults.len(), 16);
+        for a in &defaults {
+            assert!(!super::is_archived_catalog_app(a));
+        }
+
+        let names = [
+            ("NexoraRec", "NexoraAssets"),
+            ("NexoraFX", "NexoraAudio"),
+            ("NexoraPlay", "NexoraColor"),
+            ("NexoraShot", "NexoraVoice"),
+            ("NexoraConvert", "NexoraFonts"),
+            ("Nexora Rec", "NexoraAssets"),
+            ("Nexora FX", "NexoraAudio"),
+            ("Nexora Play", "NexoraColor"),
+            ("Nexora Shot", "NexoraVoice"),
+            ("Nexora Convert", "NexoraFonts"),
+        ];
+        let mut input = defaults.clone();
+        for (idx, (n, _)) in names.iter().enumerate() {
+            input.push(AppEntry {
+                name: (*n).to_string(),
+                repo: format!("https://custom-legacy.example/{idx}/OriginalRepo.git"),
+                binary: format!("legacy_binary_{idx}"),
+                availability: CatalogAvailability::SourceUnverified,
+            });
+        }
+
+        let migrated = super::migrate_saved_apps(input);
+        assert_eq!(super::Settings::default().apps.len(), 16);
+        for (idx, (n, target)) in names.iter().enumerate() {
+            let n: &str = n;
+            let target: &str = target;
+            let found = entry_of(&migrated, n);
+            assert_eq!(found.name, n, "имя legacy записи сохранено побуквенно");
+            assert_eq!(
+                found.repo,
+                format!("https://custom-legacy.example/{idx}/OriginalRepo.git"),
+                "repo записи {n} не переписывается"
+            );
+            assert!(found.binary.starts_with("legacy_binary_"), "binary записи {n} не переписывается");
+            assert!(super::is_archived_catalog_app(found));
+            assert_eq!(super::archived_repo_target(n), Some(target));
+            assert!(!super::catalog_install_enabled(found));
+            assert!(!super::catalog_launch_enabled(found));
+            assert_eq!(super::catalog_status_label(found, false), "Прежняя карточка");
+            let status_all = [
+                super::installation_status_label(found, InstallOrigin::None),
+                super::installation_status_label(found, InstallOrigin::External),
+                super::installation_status_label(found, InstallOrigin::HubManaged),
+                super::installation_status_label(found, InstallOrigin::Flatpak),
+                super::installation_status_label(found, InstallOrigin::SystemPackage),
+            ];
+            for st in status_all {
+                assert!(!st.contains("Установлено"), "legacy карточка {n} не показывает «Установлено»");
+            }
+            let reason = super::catalog_block_reason(found);
+            assert!(reason.contains("Архивная") && reason.contains(n));
+            let map_summary = super::legacy_mapping_summary(found);
+            assert!(map_summary.contains("→") && map_summary.contains(target));
+
+            for job in [
+                Job::Install(found.clone()),
+                Job::Update(found.clone()),
+                Job::Build(found.clone()),
+                Job::CleanBuild(found.clone()),
+                Job::Launch(found.clone()),
+                Job::Shortcut(found.clone()),
+                Job::OpenProject(found.clone()),
+                Job::OpenApp(found.clone()),
+                Job::Remove(found.clone()),
+            ] {
+                assert!(super::job_guard_reason(&job).is_some(), "операция legacy {n} заблокирована");
+            }
+        }
+
+        // В обычной сетке карточек (Settings::default().apps и migrate_saved_apps без legacy) — ровно 16 карточек.
+        let clean_migrate = super::migrate_saved_apps(defaults.clone());
+        assert_eq!(
+            clean_migrate.iter().filter(|a| super::is_archived_catalog_app(a)).count(),
+            0
+        );
     }
 }

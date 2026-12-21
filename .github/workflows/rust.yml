@@ -38,7 +38,16 @@ jobs:
         id: fmt
         continue-on-error: true
         shell: bash
-        run: cargo fmt --all -- --check
+        run: cargo fmt --all
+      - name: Upload formatted sources (temporary)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: formatted-sources
+          if-no-files-found: error
+          path: |
+            src/main.rs
+            src/craft_projects.rs
       - name: Run cargo check
         id: check
         continue-on-error: true

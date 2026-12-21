@@ -33,8 +33,9 @@ pub(crate) const CRAFT_SUBFOLDERS: [(&str, &str); 4] = [
     ("DeckCraft", "DeckCraft"),
 ];
 
-/// Расширения (lowercase, без точки) для связи по расширению вне папок программы.
-/// Списки попарно не пересекаются: по расширению файл принадлежит максимум одному приложению.
+/// Справочные расширения форматов диалога Open каждой программы Craft (lowercase, без точки).
+/// Списки попарно не пересекаются. Используются ТОЛЬКО для справки в UI о форматах Open программы;
+/// для автоматической привязки файла к приложению НЕ используются — только папка файла!
 const WORDCRAFT_EXTS: &[&str] = &[
     "docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html",
     "htm", "mht", "mhtml", "tex", "json", "xml",
@@ -231,17 +232,15 @@ pub(crate) fn craft_registry_file(config_dir: &Path) -> PathBuf {
     config_dir.join("craft-folders.json")
 }
 
-/// Связь файла с одним из 4 приложений Craft. Приоритет строго такой:
-/// 1. Файл лежит внутри подпапки конкретного приложения `<craft_root>/<Приложение>/...` —
-///    принадлежит этому приложению независимо от расширения (сама папка и файл прямо в корне
-///    `craft_root` по правилу папки НЕ привязываются).
-/// 2. Иначе — путь внутри зарегистрированной пользователем папки этого приложения.
-///    Если путь попадает сразу в несколько зарегистрированных папок, побеждает самая вложенная
-///    (самый длинный путь папки, детерминированный выбор). Пересечения двух одинаковых путей между
-///    разными приложениями разрешаются в пользу порядка `CRAFT_APP_NAMES` (детерминированно).
-/// 3. Иначе — только по расширению файла (без учёта регистра расширения, БЕЗ поиска слов
-///    word/pdf/grid/deck в имени файла!). Файл `word-черновик.csv` вне папок WordCraft — это таблица
-///    GridCraft (`csv`), а НЕ WordCraft. Файл `.pdf` вне папок — только PdfCraft.
+/// Связь файла с одним из 4 приложений Craft — СТРОГО по папке (без fallback по расширению):
+/// 1. Файл лежит СТРОГО ВНУТРИ подпапки конкретного приложения `<craft_root>/<Приложение>/...`
+///    (сама папка подпапки, сам корень `craft_root` и файл прямо в корне `craft_root` НЕ привязываются).
+/// 2. Иначе — файл СТРОГО ВНУТРИ зарегистрированной пользователем папки этого приложения из
+///    `CraftFolderRegistry`. При вложенности побеждает самая вложенная (самый глубокий путь папки);
+///    при равной глубине — порядок `CRAFT_APP_NAMES`.
+///
+/// Расширение файла (`.csv`, `.odt`, `.pdf`, `.PPTX`, `.docx`, `.deckcraft` и т.п.) НИКОГДА не привязывает
+/// файл к программе вне этих папок. Функция чистая: не читает и не создаёт папки на диске.
 pub(crate) fn craft_app_for_file(
     path: &Path,
     craft_root: &Path,
@@ -260,9 +259,7 @@ pub(crate) fn craft_app_for_file(
                 let depth = lexical_normalize(folder).components().count();
                 let better = match best_registered {
                     None => true,
-                    Some((best_depth, best_name)) => {
-                        depth > best_depth || (depth == best_depth && name < best_name)
-                    }
+                    Some((best_depth, _)) => depth > best_depth,
                 };
                 if better {
                     best_registered = Some((depth, name));
@@ -270,16 +267,7 @@ pub(crate) fn craft_app_for_file(
             }
         }
     }
-    if let Some((_, name)) = best_registered {
-        return Some(name);
-    }
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase)?;
-    CRAFT_APP_NAMES
-        .into_iter()
-        .find(|name| craft_extensions(name).contains(&ext.as_str()))
+    best_registered.map(|(_, name)| name)
 }
 
 /// Реальный найденный файл Craft Projects (только с диска, без демо-данных).
@@ -573,37 +561,31 @@ mod tests {
             "вложенная папка GridCraft важнее внешней папки WordCraft"
         );
 
-        // 3. Вне папок — только расширение, никаких подстрок в имени!
-        assert_eq!(
-            craft_app_for_file(&base.join("elsewhere/word-черновик.csv"), &craft_root, &reg),
-            Some("GridCraft"),
-            "word-...csv — таблица csv, не WordCraft"
-        );
-        assert_eq!(
-            craft_app_for_file(&base.join("elsewhere/grid-статья.odt"), &craft_root, &reg),
-            Some("WordCraft"),
-            "grid-...odt — документ odt WordCraft"
-        );
-        assert_eq!(
-            craft_app_for_file(
-                &base.join("elsewhere/pdf-презентация.pdf"),
-                &craft_root,
-                &reg
-            ),
-            Some("PdfCraft")
-        );
-        assert_eq!(
-            craft_app_for_file(&base.join("elsewhere/deck-таблица.PPTX"), &craft_root, &reg),
-            Some("DeckCraft")
-        );
-        assert_eq!(
-            craft_app_for_file(&base.join("elsewhere/слайды.deckcraft"), &craft_root, &reg),
-            Some("DeckCraft")
-        );
+        // 3. Отмена fallback по расширению: вне подпапок Craft и зарегистрированных папок расширение НИКОГДА не привязывает!
+        for rel in [
+            "elsewhere/word-черновик.csv",
+            "elsewhere/grid-статья.odt",
+            "elsewhere/pdf-презентация.pdf",
+            "elsewhere/deck-таблица.PPTX",
+            "elsewhere/слайды.deckcraft",
+            "Downloads/обычный-договор.docx",
+            "Downloads/прайс.csv",
+        ] {
+            assert_eq!(
+                craft_app_for_file(&base.join(rel), &craft_root, &reg),
+                None,
+                "вне подпапок Craft и зарегистрированных папок расширение не привязывает: {rel}"
+            );
+        }
         assert_eq!(
             craft_app_for_file(&craft_root.join("Отчёт.DOCX"), &craft_root, &reg),
-            Some("WordCraft"),
-            "файл прямо в корне craft_root ассоциируется по расширению"
+            None,
+            "файл прямо в корне craft_root не привязывается ни по расширению .DOCX, ни по имени"
+        );
+        assert_eq!(
+            craft_app_for_file(&craft_root.join("таблица.csv"), &craft_root, &reg),
+            None,
+            "csv прямо в корне craft_root не привязывается к GridCraft"
         );
         assert_eq!(
             craft_app_for_file(
@@ -612,7 +594,17 @@ mod tests {
                 &reg
             ),
             None,
-            "слово wordcraft в имени не является доказательством формата"
+            "слово wordcraft в имени не является доказательством принадлежности"
+        );
+        assert_eq!(
+            craft_app_for_file(&craft_root.join("WordCraft/../Отчёт.docx"), &craft_root, &reg),
+            None,
+            "путь с .. нормализуется лексически и выходит из подпапки WordCraft"
+        );
+        assert_eq!(
+            craft_app_for_file(&craft_root.join("WordCraft-sibling/x.docx"), &craft_root, &reg),
+            None,
+            "соседняя папка с похожим префиксом не считается внутри WordCraft"
         );
         assert_eq!(
             craft_app_for_file(&base.join("elsewhere/video.mp4"), &craft_root, &reg),
