@@ -28,30 +28,36 @@ const RUSTSTUDIO_BINARY: &str = "ruststudio";
 const RUSTSTUDIO_BRANCH: &str = "arena/c73f8233-ruststudio-ide";
 const RUSTSTUDIO_BROKEN_COMMIT: &str = "f76901a2c05db6e9bfffbd0d8db8f9f29c1f06cd";
 const RUSTSTUDIO_VERIFIED_COMMIT: &str = "05ad30d62dc66d83b993ac2ba00663a01b766e06";
-const RUSTSTUDIO_ICON: &[u8] = include_bytes!("../assets/icons/ruststudio-ide.png");
+const HUB_ICON_PNG: &[u8] = include_bytes!("../assets/brand/nexora-hub.png");
 fn bundled_icon_bytes(app: &AppEntry) -> Option<&'static [u8]> {
+    // Card icons shown inside Nexora Hub.
+    // Third-party apps use byte-identical official brand icons from their upstream tags/releases
+    // (assets/brand/, provenance and licenses documented in assets/brand/README.md and docs/ICONS.md).
+    // Flatpak/system packages keep installing their own menu icons and shortcuts — Hub never replaces them.
     match app.name.as_str() {
-        "NexoraStudio" => Some(&include_bytes!("../assets/icons/nexora-studio.png")[..]),
+        "OBS Studio" => Some(&include_bytes!("../assets/brand/obs-studio.png")[..]),
+        "VLC" => Some(&include_bytes!("../assets/brand/vlc.png")[..]),
+        "WordCraft" => Some(&include_bytes!("../assets/brand/wordcraft.png")[..]),
+        "PdfCraft" => Some(&include_bytes!("../assets/brand/pdfcraft.png")[..]),
+        "GridCraft" => Some(&include_bytes!("../assets/brand/gridcraft.png")[..]),
+        "DeckCraft" => Some(&include_bytes!("../assets/brand/deckcraft.png")[..]),
+        "EasyEffects" => Some(&include_bytes!("../assets/brand/easyeffects.png")[..]),
+        // Nexora ecosystem cards use family colored squircle tiles with unique initials.
+        "NexoraStudio" => Some(&include_bytes!("../assets/brand/nexora-studio.png")[..]),
+        "NexoraMusic" => Some(&include_bytes!("../assets/brand/nexora-music.png")[..]),
+        "NexoraGrab" => Some(&include_bytes!("../assets/brand/nexora-grab.png")[..]),
+        "NexoraVoice" => Some(&include_bytes!("../assets/brand/nexora-voice.png")[..]),
+        "NexoraBrowser" => Some(&include_bytes!("../assets/brand/nexora-browser.png")[..]),
+        "NexoraAudio" => Some(&include_bytes!("../assets/brand/nexora-audio.png")[..]),
+        "NexoraFonts" => Some(&include_bytes!("../assets/brand/nexora-fonts.png")[..]),
+        "NexoraColor" => Some(&include_bytes!("../assets/brand/nexora-color.png")[..]),
+        "RUSTSTUDIO-IDE" => Some(&include_bytes!("../assets/brand/ruststudio-ide.png")[..]),
+        // Historical bundled icons of legacy records preserved from old settings (source files kept untouched).
         "NexoraRec" => Some(&include_bytes!("../assets/icons/nexora-rec.png")[..]),
         "NexoraFX" => Some(&include_bytes!("../assets/icons/nexora-fx.png")[..]),
         "NexoraPlay" => Some(&include_bytes!("../assets/icons/nexora-play.png")[..]),
-        "NexoraMusic" => Some(&include_bytes!("../assets/icons/nexora-music.png")[..]),
         "NexoraShot" => Some(&include_bytes!("../assets/icons/nexora-shot.png")[..]),
-        "NexoraGrab" => Some(&include_bytes!("../assets/icons/nexora-grab.png")[..]),
         "NexoraConvert" => Some(&include_bytes!("../assets/icons/nexora-convert.png")[..]),
-        "OBS Studio" => Some(&include_bytes!("../assets/icons/obs-studio.png")[..]),
-        "VLC" => Some(&include_bytes!("../assets/icons/vlc.png")[..]),
-        "WordCraft" => Some(&include_bytes!("../assets/icons/wordcraft.png")[..]),
-        "PdfCraft" => Some(&include_bytes!("../assets/icons/pdfcraft.png")[..]),
-        "GridCraft" => Some(&include_bytes!("../assets/icons/gridcraft.png")[..]),
-        "DeckCraft" => Some(&include_bytes!("../assets/icons/deckcraft.png")[..]),
-        "EasyEffects" => Some(&include_bytes!("../assets/icons/easyeffects.png")[..]),
-        "NexoraBrowser" => Some(&include_bytes!("../assets/icons/nexora-browser.png")[..]),
-        "NexoraAudio" => Some(&include_bytes!("../assets/icons/nexora-audio.png")[..]),
-        "NexoraFonts" => Some(&include_bytes!("../assets/icons/nexora-fonts.png")[..]),
-        "NexoraVoice" => Some(&include_bytes!("../assets/icons/nexora-voice.png")[..]),
-        "NexoraColor" => Some(&include_bytes!("../assets/icons/nexora-color.png")[..]),
-        "RUSTSTUDIO-IDE" => Some(RUSTSTUDIO_ICON),
         _ => None,
     }
 }
@@ -2726,13 +2732,22 @@ fn command_exists(name: &str) -> bool {
     Command::new("sh").arg("-c").arg(format!("command -v {name} >/dev/null 2>&1")).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|status| status.success())
 }
 fn brand_mark(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+    // Vector version of the standalone Hub icon (assets/brand/nexora-hub.png/svg): four colored launcher tiles.
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(27, 35, 55));
-    painter.rect_stroke(rect, 8.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(78, 112, 226)), egui::StrokeKind::Inside);
-    painter.line_segment([egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0), egui::pos2(rect.left() + 13.0, rect.top() + 7.0)], egui::Stroke::new(2.7_f32, egui::Color32::from_rgb(110, 203, 255)));
-    painter.line_segment([egui::pos2(rect.left() + 13.0, rect.top() + 7.0), egui::pos2(rect.left() + 18.0, rect.bottom() - 7.0)], egui::Stroke::new(2.7_f32, egui::Color32::from_rgb(150, 120, 255)));
-    painter.circle_filled(egui::pos2(rect.right() - 6.0, rect.top() + 6.0), 2.0, egui::Color32::from_rgb(111, 242, 208));
+    painter.rect_filled(rect, 7.0, egui::Color32::from_rgb(25, 36, 62));
+    let cell = 11.0_f32;
+    let gap = 3.0_f32;
+    let x0 = rect.left() + (rect.width() - (2.0_f32 * cell + gap)) / 2.0_f32;
+    let y0 = rect.top() + (rect.height() - (2.0_f32 * cell + gap)) / 2.0_f32;
+    for (dx, dy, col) in [
+        (0.0_f32, 0.0_f32, egui::Color32::from_rgb(56, 189, 248)),
+        (cell + gap, 0.0_f32, egui::Color32::from_rgb(52, 211, 153)),
+        (0.0_f32, cell + gap, egui::Color32::from_rgb(167, 139, 250)),
+        (cell + gap, cell + gap, egui::Color32::from_rgb(251, 191, 36)),
+    ] {
+        painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x0 + dx, y0 + dy), egui::vec2(cell, cell)), 3.0_f32, col);
+    }
 }
 
 struct Nexora {
@@ -3652,8 +3667,8 @@ fn main() -> eframe::Result<()> {
     let operations = Arc::new(OperationRegistry::default());
     let worker_operations = operations.clone();
     thread::Builder::new().name("nexora-worker".into()).spawn(move || worker(jobs_rx, events_tx, worker_paths, worker_shutdown, worker_operations)).expect("Не удалось запустить обработчик приложений");
-    let icon_image = image::load_from_memory(include_bytes!("../assets/icon.png"))
-        .expect("Не удалось загрузить значок Nexora").to_rgba8();
+    let icon_image = image::load_from_memory(HUB_ICON_PNG)
+        .expect("Не удалось загрузить значок Nexora Hub").to_rgba8();
     let (icon_width, icon_height) = icon_image.dimensions();
     let window_icon = egui::IconData { rgba: icon_image.into_raw(), width: icon_width, height: icon_height };
     let options = eframe::NativeOptions {
@@ -3682,7 +3697,7 @@ mod tests {
         stream_command, system_package, source_branch, verify_and_install_binary_file,
         verify_git_source_refs, AppEntry, AppPaths, CancelSignal, CatalogAvailability, OperationRegistry,
         Settings, NEVER_CANCELLED, GRAB_RELEASE_URL, GRAB_RELEASE_SHA256, GRAB_REPO, RUSTSTUDIO_BINARY,
-        RUSTSTUDIO_BRANCH, RUSTSTUDIO_ICON, RUSTSTUDIO_REPO, STUDIO_BRANCH, STUDIO_REPO, VOICE_REPO,
+        RUSTSTUDIO_BRANCH, RUSTSTUDIO_REPO, STUDIO_BRANCH, HUB_ICON_PNG, STUDIO_REPO, VOICE_REPO,
         binary_release_download, update_install_target, hub_shortcut_locations,
     };
     use std::{
@@ -3974,17 +3989,59 @@ mod tests {
     }
 
     #[test]
-    fn requested_nexora_cards_have_valid_and_distinct_bundled_icons() {
+    fn all_canonical_and_archived_card_icons_are_valid_and_pairwise_distinct() {
         let apps = Settings::default().apps;
-        let icons = apps.iter().map(|app| {
-            let bytes = bundled_icon_bytes(app).expect("catalog program should have a built-in icon");
-            let image = image::load_from_memory(bytes).expect("built-in icon should be a valid image");
-            assert_eq!(image.width(), image.height());
-            assert!(image.width() >= 256);
-            bytes
-        }).collect::<Vec<_>>();
-        assert!(icons.windows(2).all(|pair| pair[0] != pair[1]));
-        assert!(image::load_from_memory(RUSTSTUDIO_ICON).is_ok());
+        let mut entries: Vec<AppEntry> = apps.clone();
+        for name in ["NexoraRec", "NexoraFX", "NexoraPlay", "NexoraShot", "NexoraConvert"] {
+            entries.push(AppEntry { name: name.into(), repo: String::new(), binary: String::new(), availability: CatalogAvailability::SourceUnverified });
+        }
+        assert_eq!(entries.len(), 21);
+        let mut seen = std::collections::HashSet::new();
+        for app in &entries {
+            let bytes = bundled_icon_bytes(app).unwrap_or_else(|| panic!("{} has a card icon", app.name));
+            let image = image::load_from_memory(bytes).unwrap_or_else(|e| panic!("{} icon decodes as PNG: {e}", app.name));
+            assert_eq!(image.width(), image.height(), "{} icon square", app.name);
+            assert!(image.width() >= 256, "{} icon >=256px ({}px)", app.name, image.width());
+            assert!(seen.insert(bytes.to_vec()), "icon collision for {}", app.name);
+        }
+        assert_eq!(seen.len(), 21, "all 16 canonical and 5 historical icons have pairwise distinct bytes");
+    }
+
+    #[test]
+    fn third_party_cards_use_official_upstream_branding_dimensions() {
+        let apps = Settings::default().apps;
+        // These exact sizes belong to official upstream PNGs in assets/brand/ (not generated initial tiles).
+        for (name, expected_px) in [("OBS Studio", 512), ("VLC", 256), ("WordCraft", 512), ("PdfCraft", 512), ("GridCraft", 512), ("DeckCraft", 512), ("EasyEffects", 512)] {
+            let bytes = bundled_icon_bytes(entry_of(&apps, name)).unwrap();
+            let image = image::load_from_memory(bytes).unwrap();
+            assert_eq!(image.width(), expected_px, "{name} upstream brand asset width");
+            assert_eq!(image.height(), expected_px, "{name} upstream brand asset height");
+        }
+    }
+
+    #[test]
+    fn hub_window_icon_is_its_own_original_asset_and_all_svg_companions_exist() {
+        let hub_img = image::load_from_memory(HUB_ICON_PNG).expect("Hub window icon is valid PNG");
+        assert_eq!((hub_img.width(), hub_img.height()), (512, 512));
+        for app in Settings::default().apps.iter() {
+            assert_ne!(Some(HUB_ICON_PNG), bundled_icon_bytes(app), "Hub icon never doubles as a card tile for {}", app.name);
+        }
+        for svg in [
+            include_str!("../assets/brand/nexora-hub.svg"),
+            include_str!("../assets/brand/nexora-studio.svg"),
+            include_str!("../assets/brand/nexora-music.svg"),
+            include_str!("../assets/brand/nexora-grab.svg"),
+            include_str!("../assets/brand/nexora-voice.svg"),
+            include_str!("../assets/brand/nexora-browser.svg"),
+            include_str!("../assets/brand/nexora-audio.svg"),
+            include_str!("../assets/brand/nexora-fonts.svg"),
+            include_str!("../assets/brand/nexora-color.svg"),
+            include_str!("../assets/brand/ruststudio-ide.svg"),
+        ] {
+            assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
+            assert!(svg.contains("viewBox=\"0 0 512 512\""));
+        }
+        assert!(include_str!("../assets/brand/easyeffects.svg").contains("<svg"));
     }
 
     #[test]
