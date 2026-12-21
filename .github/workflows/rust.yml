@@ -103,7 +103,11 @@ jobs:
           TEST_OUTCOME: ${{ steps.test.outcome }}
           RELEASE_OUTCOME: ${{ steps.release.outcome }}
         run: |
-          echo "::notice title=Verification outcomes::check=$CHECK_OUTCOME test=$TEST_OUTCOME release=$RELEASE_OUTCOME"
+          TEST_RESULT_LINE="$(grep -E '^test result:' "$RUNNER_TEMP/cargo-test.log" | tail -n 1 || true)"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//%/%25}"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\r'/%0D}"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\n'/%0A}"
+          echo "::notice title=Verification outcomes::check=$CHECK_OUTCOME test=$TEST_OUTCOME release=$RELEASE_OUTCOME ($TEST_RESULT_LINE)"
           printf '%s\n' '| Command | Outcome |' '| --- | --- |' >> "$GITHUB_STEP_SUMMARY"
           printf '| cargo check --all-targets | %s |\n' "$CHECK_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
           printf '| cargo test | %s |\n' "$TEST_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
