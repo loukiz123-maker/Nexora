@@ -597,12 +597,20 @@ mod tests {
             "слово wordcraft в имени не является доказательством принадлежности"
         );
         assert_eq!(
-            craft_app_for_file(&craft_root.join("WordCraft/../Отчёт.docx"), &craft_root, &reg),
+            craft_app_for_file(
+                &craft_root.join("WordCraft/../Отчёт.docx"),
+                &craft_root,
+                &reg
+            ),
             None,
             "путь с .. нормализуется лексически и выходит из подпапки WordCraft"
         );
         assert_eq!(
-            craft_app_for_file(&craft_root.join("WordCraft-sibling/x.docx"), &craft_root, &reg),
+            craft_app_for_file(
+                &craft_root.join("WordCraft-sibling/x.docx"),
+                &craft_root,
+                &reg
+            ),
             None,
             "соседняя папка с похожим префиксом не считается внутри WordCraft"
         );
