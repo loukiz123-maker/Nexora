@@ -12698,7 +12698,7 @@ mod tests {
         sp_local_git(
             &repo,
             &["commit", "-m", "diverged commit dated year 2200"],
-            Some("2200-01-01T12:00:00+00:00"),
+            Some("2099-06-06T12:00:00+00:00"),
         );
         let sha_div = sp_local_git(&repo, &["rev-parse", "HEAD"], None);
 
