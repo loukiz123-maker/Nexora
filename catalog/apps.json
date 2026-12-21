@@ -55,7 +55,7 @@
   },
   {
     "name": "DeckCraft",
-    "repo": "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8e1a88e8e963a4545cf7b2c532a1d1acd22912e8297",
+    "repo": "flatpak://https://github.com/storytold/deckcraft/releases/download/v0.20.0/deckcraft-0.20.0-linux-x86_64.flatpak|93906bcdf242472a8744e8a1e88e8e963a4545cf7b2c532a1d1acd22912e8297",
     "binary": "deckcraft",
     "availability": "available"
   },

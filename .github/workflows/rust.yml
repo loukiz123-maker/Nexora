@@ -20,6 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: actions/cache@v4
         with:
           path: |
@@ -32,6 +34,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes pkg-config desktop-file-utils libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Format Rust sources (temporary CI formatting pass)
+        run: cargo fmt --all
       - name: Run cargo check
         id: check
         continue-on-error: true
@@ -96,6 +100,12 @@ jobs:
           PY
           fi
           exit "$result"
+      - name: Upload formatted sources (temporary artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: formatted-src
+          path: src/
       - name: Summarize verification outcomes
         shell: bash
         env:
