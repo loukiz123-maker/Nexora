@@ -2,7 +2,7 @@
 // Source: https://github.com/EricVogt93/artcraft-launcher
 // This small Nexora-specific port keeps the sidebar control and dark palette only;
 // the launcher workflow and application cards are implemented by Nexora.
-use egui::{Color32, Context, FontId, Response, Stroke, Ui, Vec2, Visuals};
+use eframe::egui::{self, Color32, Context, FontId, Response, Stroke, Ui, Vec2, Visuals};
 
 #[derive(Clone, Copy)]
 pub struct Palette {

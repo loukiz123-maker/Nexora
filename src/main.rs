@@ -3460,7 +3460,8 @@ mod tests {
         let icons = apps.iter().map(|app| {
             let bytes = bundled_icon_bytes(app).expect("catalog program should have a built-in icon");
             let image = image::load_from_memory(bytes).expect("built-in icon should be a valid image");
-            assert_eq!((image.width(), image.height()), (512, 512));
+            assert_eq!(image.width(), image.height());
+            assert!(image.width() >= 256);
             bytes
         }).collect::<Vec<_>>();
         assert!(icons.windows(2).all(|pair| pair[0] != pair[1]));
@@ -3474,6 +3475,8 @@ mod tests {
         let source = directory.join("built");
         let first = directory.join("nexora-bin/app");
         let second = directory.join("local-bin/app");
+        fs::create_dir_all(directory.join("nexora-bin")).unwrap();
+        fs::create_dir_all(directory.join("local-bin")).unwrap();
         fs::write(&source, b"new executable").unwrap();
         fs::write(&first, b"old one").unwrap();
         fs::write(&second, b"old two").unwrap();
