@@ -10,8 +10,6 @@ jobs:
   test-and-release:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    permissions:
-      contents: write
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
@@ -36,27 +34,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes pkg-config desktop-file-utils libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-      - name: Temporary format and report diff (will be removed)
+      - name: Check Rust formatting
+        id: fmt
+        continue-on-error: true
         shell: bash
-        env:
-          GH_TOKEN_FOR_FMT: ${{ secrets.GITHUB_TOKEN }}
-          COMMIT_SHA_FOR_FMT: ${{ github.sha }}
-          REPO_FOR_FMT: ${{ github.repository }}
-        run: |
-          cargo fmt --all
-          git diff -- src/ > /tmp/fmt_diff.txt
-          python3 - <<'PYFMT'
-          import json, os, urllib.request
-          diff = open('/tmp/fmt_diff.txt', encoding='utf-8').read() or '<empty-diff>'
-          url = f"https://api.github.com/repos/{os.environ['REPO_FOR_FMT']}/commits/{os.environ['COMMIT_SHA_FOR_FMT']}/comments"
-          req = urllib.request.Request(url, data=json.dumps({"body": "NXFMT\n" + diff}).encode(), headers={
-              "Authorization": f"Bearer {os.environ['GH_TOKEN_FOR_FMT']}",
-              "Accept": "application/vnd.github+json",
-              "User-Agent": "nexora-fmt-diff",
-          }, method="POST")
-          with urllib.request.urlopen(req, timeout=30) as r:
-              print("posted diff status", r.status)
-          PYFMT
+        run: cargo fmt --all -- --check
       - name: Run cargo check
         id: check
         continue-on-error: true

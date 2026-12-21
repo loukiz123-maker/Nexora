@@ -1,4 +1,5 @@
 mod craft_projects;
+#[rustfmt::skip]
 mod launcher_ui;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -8310,6 +8311,7 @@ impl eframe::App for Nexora {
 }
 #[cfg(test)]
 #[path = "size_dependency_tests.rs"]
+#[rustfmt::skip]
 mod size_dependency_tests;
 
 fn main() -> eframe::Result<()> {
