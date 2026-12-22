@@ -232,3 +232,195 @@ pub(crate) fn trunc_label(ui: &mut Ui, text: impl Into<String>, color: Color32, 
             .halign(Align::LEFT),
     );
 }
+
+/// Единая рамка карточек и панелей содержимого (скругление 5 px, поля 16 px).
+pub(crate) fn card_frame(palette: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.raised)
+        .stroke(Stroke::new(1.0_f32, palette.line))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::same(16))
+}
+
+pub(crate) fn panel_frame(palette: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0_f32, palette.line))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::same(16))
+}
+
+/// Обёртка с `Layout::top_down(Align::LEFT)` (не justified) для содержимого секций и блоков.
+pub(crate) fn top_down_left(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(
+        UiBuilder::new().layout(Layout::top_down(Align::LEFT)),
+        add_contents,
+    );
+}
+
+/// Стандартный сворачиваемый блок в стиле темы; содержимое всегда внутри `top_down(Align::LEFT)`.
+pub(crate) fn collapsible(
+    ui: &mut Ui,
+    palette: Palette,
+    id_salt: &str,
+    title: &str,
+    default_open: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    ui.push_id(id_salt, |ui| {
+        egui::CollapsingHeader::new(RichText::new(title).size(13.5).color(palette.ink))
+            .id_salt(id_salt)
+            .default_open(default_open)
+            .show(ui, |ui| {
+                top_down_left(ui, add_contents);
+            });
+    });
+}
+
+fn tab_paint(ui: &mut Ui, rect: egui::Rect, response: &Response, selected: bool) -> Palette {
+    let palette = Palette::dark();
+    let painter = ui.painter();
+    if selected {
+        painter.rect(
+            rect,
+            f32::from(RADIUS),
+            palette.selected,
+            Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.is_pointer_button_down_on() {
+        painter.rect_filled(rect, f32::from(RADIUS), palette.outline_pressed);
+    } else if response.hovered() {
+        painter.rect_filled(rect, f32::from(RADIUS), palette.card_hover);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            f32::from(RADIUS),
+            Stroke::new(1.5_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    palette
+}
+
+/// Вкладка фиксированной ширины (36 px высотой), текст строго по центру.
+pub(crate) fn tab_button(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
+    tab_button_with_tip(ui, label, selected, width, None)
+}
+
+pub(crate) fn tab_button_with_tip(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    width: f32,
+    tooltip: Option<String>,
+) -> Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, BUTTON_HEIGHT), egui::Sense::click());
+    let palette = tab_paint(ui, rect, &response, selected);
+    let color = if selected { palette.ink } else { palette.muted };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.5),
+        color,
+    );
+    if let Some(tip) = tooltip {
+        if !tip.is_empty() {
+            response = response.on_hover_text(tip);
+        }
+    }
+    response
+}
+
+/// Кнопка с иконкой и подписью в одну строку (иконка + текст центрируются вместе), ширина фиксирована.
+pub(crate) fn icon_button_fixed(
+    ui: &mut Ui,
+    icon: &str,
+    label: &str,
+    selected: bool,
+    width: f32,
+    tooltip: Option<String>,
+) -> Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(egui::vec2(width, BUTTON_HEIGHT), egui::Sense::click());
+    let palette = tab_paint(ui, rect, &response, selected);
+    let icon_font = FontId::proportional(15.0);
+    let text_font = FontId::proportional(13.0);
+    let color = if selected { palette.ink } else { palette.muted };
+    let icon_w = if icon.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(icon.to_string(), icon_font.clone(), color)
+            .size()
+            .x
+    };
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(label.to_string(), text_font.clone(), color)
+            .size()
+            .x
+    };
+    let gap = if !icon.is_empty() && !label.is_empty() {
+        6.0
+    } else {
+        0.0
+    };
+    let total = icon_w + gap + text_w;
+    let mut x = rect.center().x - total / 2.0;
+    if !icon.is_empty() {
+        ui.painter().text(
+            egui::pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            icon,
+            icon_font,
+            if selected { palette.accent } else { color },
+        );
+        x += icon_w + gap;
+    }
+    if !label.is_empty() {
+        ui.painter().text(
+            egui::pos2(x, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            text_font,
+            color,
+        );
+    }
+    if let Some(tip) = tooltip {
+        if !tip.is_empty() {
+            response = response.on_hover_text(tip);
+        }
+    }
+    response
+}
+
+/// Чип фильтра: выбранный отмечен цветом `selected` и акцентом, невыбранный нейтральный.
+pub(crate) fn filter_chip(ui: &mut Ui, label: &str, selected: bool, width: f32) -> Response {
+    tab_button(ui, label, selected, width)
+}
+
+/// Заголовок секции в одну строку с необязательным счётчиком.
+pub(crate) fn section_title(ui: &mut Ui, palette: Palette, title: &str, count: Option<usize>) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(RichText::new(title).size(14.0).strong().color(palette.ink))
+                .truncate(),
+        );
+        if let Some(count) = count {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(count.to_string())
+                        .size(12.5)
+                        .color(palette.faint),
+                )
+                .truncate(),
+            );
+        }
+    });
+}
