@@ -1870,12 +1870,14 @@ mod tests {
         // Real live process started by us — detection never stops it, and we clean ONLY our own child.
         let bin_copy = root.join("nx-live-detect-test-bin");
         fs::copy("/usr/bin/sleep", &bin_copy).unwrap();
+        let stderr_log = root.join("sleep-stderr.log");
+        let stderr_file = fs::File::create(&stderr_log).unwrap();
         let mut sleep_cmd = Command::new(&bin_copy);
         sleep_cmd
             .arg("15")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(stderr_file));
         // Запускаем наш контрольный процесс в собственной группе процессов: параллельные тесты
         // таймаутов/отмены шлют SIGTERM группам своих задач, и наш общий тестовый процесс-раннер
         // не должен служить источником групповых сигналов для этого наблюдаемого процесса.
@@ -1895,11 +1897,12 @@ mod tests {
             found
         );
         let child_status = child.try_wait();
-        assert!(
-            matches!(&child_status, Ok(None)),
-            "running_instances must NOT kill or signal the process it detects; try_wait returned {:?}",
-            child_status
-        );
+        if !matches!(&child_status, Ok(None)) {
+            let err_text = fs::read_to_string(&stderr_log).unwrap_or_default();
+            panic!(
+                "running_instances must NOT kill or signal the process it detects; try_wait={child_status:?}; stderr={err_text:?}"
+            );
+        }
         let warn = running_warning_for_pids("TestApp", &found);
         assert!(warn.contains("НЕ закрывается принудительно"));
         assert!(warn.contains("при следующем запуске"));
