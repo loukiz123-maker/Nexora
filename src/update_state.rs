@@ -1867,57 +1867,57 @@ mod tests {
         );
         assert!(running_instances_in(&proc_root, "").is_empty());
 
-        // Real live process started by us — detection never stops it, and we clean ONLY our own child.
-        // На Ubuntu 24.04 `/usr/bin/sleep` — multicall-бинарник uutils coreutils: если просто скопировать
-        // его под другим именем, он ищет утилиту по `argv[0]` и сам завершается с кодом 1 («unknown program»),
-        // оставаясь зомби с уже выставленным ядром `comm` от имени файла. Поэтому используем символическую
-        // ссылку с уникальным именем (ядро ставит `comm` = `nx-live-detect-` по имени ссылки), а `argv[0]`
-        // оставляем `"sleep"`, чтобы и GNU, и uutils coreutils запускали именно утилиту `sleep 15`.
-        let stderr_log = root.join("sleep-stderr.log");
-        let stderr_file = fs::File::create(&stderr_log).unwrap();
-        #[cfg(not(unix))]
-        let bin_link = PathBuf::from("/usr/bin/sleep");
-        #[cfg(unix)]
-        let bin_link = root.join("nx-live-detect-test-bin");
-        let mut sleep_cmd = Command::new(&bin_link);
-        sleep_cmd
-            .arg("15")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file));
-        #[cfg(unix)]
+        // Real live process started by us — detection never stops it, and we clean ONLY our own child group.
+        // На Ubuntu 24.04 `/usr/bin/sleep` — multicall-бинарник uutils/cargo-coreutils, который при копировании
+        // или запуске под чужим именем сам падает с exit(1) («unknown program» / «Security violation»), оставаясь
+        // зомби. Вместо копирования coreutils запускаем `#!/bin/sh` скрипт под уникальным именем (по нему ядро
+        // выставляет `comm` = `nx-live-detect-`), который запускает `sleep 15` и живёт всё это время без `exec`.
+        // Своя process group позволяет убрать при очистке только наш скрипт и его дочерний `sleep`, не задевая
+        // общую группу тестового раннера и чужие программы.
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::CommandExt;
-            std::os::unix::fs::symlink("/usr/bin/sleep", &bin_link).unwrap();
-            sleep_cmd.arg0("sleep");
-            // Запускаем наш контрольный процесс в собственной группе процессов: параллельные тесты
-            // таймаутов/отмены шлют SIGTERM группам своих задач, и наш общий тестовый процесс-раннер
-            // не должен служить источником групповых сигналов для этого наблюдаемого процесса.
-            // Сам `running_instances` по-прежнему ищет его в общем `/proc` независимо от группы.
-            sleep_cmd.process_group(0);
-        }
-        let mut child = sleep_cmd.spawn().unwrap();
-        std::thread::sleep(Duration::from_millis(150));
-        let found = running_instances("nx-live-detect-test-bin");
-        assert!(
-            found.contains(&child.id()),
-            "expected to find own child {} in {:?}",
-            child.id(),
-            found
-        );
-        let child_status = child.try_wait();
-        if !matches!(&child_status, Ok(None)) {
-            let err_text = fs::read_to_string(&stderr_log).unwrap_or_default();
-            panic!(
-                "running_instances must NOT kill or signal the process it detects; try_wait={child_status:?}; stderr={err_text:?}"
+            let script_path = root.join("nx-live-detect-test-bin");
+            fs::write(&script_path, b"#!/bin/sh\nsleep 15\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let stderr_log = root.join("proc-script-stderr.log");
+            let stderr_file = fs::File::create(&stderr_log).unwrap();
+            let mut proc_script = Command::new(&script_path);
+            proc_script
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file));
+            {
+                use std::os::unix::process::CommandExt;
+                proc_script.process_group(0);
+            }
+            let mut child = proc_script.spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            let found = running_instances("nx-live-detect-test-bin");
+            assert!(
+                found.contains(&child.id()),
+                "expected to find own child {} in {:?}",
+                child.id(),
+                found
             );
-        }
-        let warn = running_warning_for_pids("TestApp", &found);
-        assert!(warn.contains("НЕ закрывается принудительно"));
-        assert!(warn.contains("при следующем запуске"));
+            let child_status = child.try_wait();
+            if !matches!(&child_status, Ok(None)) {
+                let err_text = fs::read_to_string(&stderr_log).unwrap_or_default();
+                panic!(
+                    "running_instances must NOT kill or signal the process it detects; try_wait={child_status:?}; stderr={err_text:?}"
+                );
+            }
+            let warn = running_warning_for_pids("TestApp", &found);
+            assert!(warn.contains("НЕ закрывается принудительно"));
+            assert!(warn.contains("при следующем запуске"));
 
-        let _ = child.kill();
-        let _ = child.wait();
+            let pgid = format!("-{}", child.id());
+            let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
