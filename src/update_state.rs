@@ -1868,23 +1868,32 @@ mod tests {
         assert!(running_instances_in(&proc_root, "").is_empty());
 
         // Real live process started by us — detection never stops it, and we clean ONLY our own child.
-        let bin_copy = root.join("nx-live-detect-test-bin");
-        fs::copy("/usr/bin/sleep", &bin_copy).unwrap();
+        // На Ubuntu 24.04 `/usr/bin/sleep` — multicall-бинарник uutils coreutils: если просто скопировать
+        // его под другим именем, он ищет утилиту по `argv[0]` и сам завершается с кодом 1 («unknown program»),
+        // оставаясь зомби с уже выставленным ядром `comm` от имени файла. Поэтому используем символическую
+        // ссылку с уникальным именем (ядро ставит `comm` = `nx-live-detect-` по имени ссылки), а `argv[0]`
+        // оставляем `"sleep"`, чтобы и GNU, и uutils coreutils запускали именно утилиту `sleep 15`.
         let stderr_log = root.join("sleep-stderr.log");
         let stderr_file = fs::File::create(&stderr_log).unwrap();
-        let mut sleep_cmd = Command::new(&bin_copy);
+        #[cfg(not(unix))]
+        let bin_link = PathBuf::from("/usr/bin/sleep");
+        #[cfg(unix)]
+        let bin_link = root.join("nx-live-detect-test-bin");
+        let mut sleep_cmd = Command::new(&bin_link);
         sleep_cmd
             .arg("15")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
-        // Запускаем наш контрольный процесс в собственной группе процессов: параллельные тесты
-        // таймаутов/отмены шлют SIGTERM группам своих задач, и наш общий тестовый процесс-раннер
-        // не должен служить источником групповых сигналов для этого наблюдаемого процесса.
-        // Сам `running_instances` по-прежнему ищет его в общем `/proc` независимо от группы.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            std::os::unix::fs::symlink("/usr/bin/sleep", &bin_link).unwrap();
+            sleep_cmd.arg0("sleep");
+            // Запускаем наш контрольный процесс в собственной группе процессов: параллельные тесты
+            // таймаутов/отмены шлют SIGTERM группам своих задач, и наш общий тестовый процесс-раннер
+            // не должен служить источником групповых сигналов для этого наблюдаемого процесса.
+            // Сам `running_instances` по-прежнему ищет его в общем `/proc` независимо от группы.
             sleep_cmd.process_group(0);
         }
         let mut child = sleep_cmd.spawn().unwrap();
@@ -1907,8 +1916,8 @@ mod tests {
         assert!(warn.contains("НЕ закрывается принудительно"));
         assert!(warn.contains("при следующем запуске"));
 
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = fs::remove_dir_all(&root);
     }
 
