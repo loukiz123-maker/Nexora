@@ -7765,6 +7765,37 @@ fn is_media_project_file(path: &Path) -> bool {
 }
 const MAX_WORKSPACE_SCAN_ITEMS_PER_GROUP: usize = 500;
 const MAX_WORKSPACE_SCAN_VISITS_PER_GROUP: usize = 3500;
+fn is_video_media_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v"
+    )
+}
+
+fn is_audio_media_file(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "wav" | "flac" | "mp3" | "ogg" | "m4a" | "aac" | "opus"
+    )
+}
+
+fn workspace_file_matches_kind(path: &Path, kind: &str) -> bool {
+    match kind {
+        "Проект" => is_media_project_file(path),
+        "Запись экрана" => is_video_media_file(path),
+        "Аудиозапись" => is_audio_media_file(path),
+        _ => false,
+    }
+}
+
 fn collect_workspace_files(
     root: &Path,
     kind: &str,
@@ -7797,7 +7828,7 @@ fn collect_workspace_files(
         }
         if path.is_dir() {
             collect_workspace_files(&path, kind, depth + 1, result, visited);
-        } else if path.is_file() && (kind != "Проект" || is_media_project_file(&path)) {
+        } else if path.is_file() && workspace_file_matches_kind(&path, kind) {
             let metadata = fs::metadata(&path).ok();
             result.push(WorkspaceItem {
                 path,
@@ -11441,6 +11472,88 @@ mod tests {
         assert!(entry_present.contains(&format!("Path={}\n", real_dir.display())));
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_items_filter_by_kind_and_skip_log_and_foreign_files() {
+        let root = unique_temp_dir("workspace-media-kinds");
+        let paths = test_paths(&root.join("hub-data"));
+        let proj_dir = paths.projects.join("MyProject");
+        let rec_dir = paths.media.join("Recordings");
+        let audio_dir = paths.media.join("Audio");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::create_dir_all(&audio_dir).unwrap();
+
+        for file in ["clip.mp4", "scene.kdenlive", "notes.log", "readme.txt"] {
+            fs::write(proj_dir.join(file), b"test").unwrap();
+        }
+        for file in [
+            "screen.mp4",
+            "demo.mkv",
+            "mic.wav",
+            "record.log",
+            "note.txt",
+        ] {
+            fs::write(rec_dir.join(file), b"test").unwrap();
+        }
+        for file in [
+            "voice.wav",
+            "track.flac",
+            "video.mp4",
+            "audio.log",
+            "readme.md",
+        ] {
+            fs::write(audio_dir.join(file), b"test").unwrap();
+        }
+
+        let items = super::workspace_items(&paths);
+        let names_of = |kind: &str| -> Vec<String> {
+            let mut names: Vec<String> = items
+                .iter()
+                .filter(|item| item.kind == kind && item.path.is_file())
+                .map(|item| {
+                    item.path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names_of("Проект"),
+            vec!["clip.mp4".to_string(), "scene.kdenlive".to_string()]
+        );
+        assert_eq!(
+            names_of("Запись экрана"),
+            vec!["demo.mkv".to_string(), "screen.mp4".to_string()],
+            "в записях экрана остаются только видео-файлы"
+        );
+        assert_eq!(
+            names_of("Аудиозапись"),
+            vec!["track.flac".to_string(), "voice.wav".to_string()],
+            "в аудиозаписях остаются только аудио-файлы"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|item| item.path.extension().and_then(|e| e.to_str()) != Some("log")),
+            ".log файлы не должны попадать в список"
+        );
+        let folder_item = items
+            .iter()
+            .find(|item| item.path == proj_dir)
+            .expect("папка проекта присутствует в списке");
+        assert_eq!(folder_item.kind, "Проект");
+        assert!(
+            folder_item.path.is_dir(),
+            "папка определяется через path.is_dir()"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

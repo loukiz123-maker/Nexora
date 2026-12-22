@@ -19,7 +19,6 @@ pub(crate) enum Tab {
 pub(crate) enum ProjectsTab {
     Files,
     Craft,
-    Folders,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

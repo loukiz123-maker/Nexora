@@ -38,7 +38,7 @@ impl crate::Nexora {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Проверить систему").clicked() { self.page = crate::ui::Tab::System; }
-                if ui.button("Папки Nexora").clicked() { self.page = crate::ui::Tab::Projects; self.projects_tab = crate::ui::ProjectsTab::Folders; }
+                if ui.button("Папки Nexora").clicked() { self.page = crate::ui::Tab::System; }
                 if ui.button("Добавить программу из GitHub").clicked() { self.page = crate::ui::Tab::Apps; self.add_dialog_open = true; }
                 let check_label = if self.self_update_busy { "Идёт обновление…" } else { "Проверить наличие обновления" };
                 if ui.add_enabled(!self.self_update_busy, egui::Button::new(check_label)).clicked() {

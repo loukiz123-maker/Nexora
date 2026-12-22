@@ -1,330 +1,326 @@
 use super::{theme, ProjectsTab};
 use crate::{
     craft_projects, human_size, installation_status_label, is_archived_catalog_app,
-    is_managed_hub_binary, relative_time, workspace_roots, Job, WorkspaceItem,
+    is_audio_media_file, is_managed_hub_binary, relative_time, Job, WorkspaceItem,
 };
 
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn show(nexora: &mut crate::Nexora, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-        if theme::tab_button(
-            ui,
-            "Мои файлы и проекты",
-            nexora.projects_tab == ProjectsTab::Files,
-            196.0,
-        )
-        .clicked()
-        {
-            nexora.projects_tab = ProjectsTab::Files;
-        }
-        if theme::tab_button(
-            ui,
-            "Craft Projects",
-            nexora.projects_tab == ProjectsTab::Craft,
-            144.0,
-        )
-        .clicked()
-        {
-            nexora.projects_tab = ProjectsTab::Craft;
-        }
-        if theme::tab_button(
-            ui,
-            "Папки Nexora",
-            nexora.projects_tab == ProjectsTab::Folders,
-            140.0,
-        )
-        .clicked()
-        {
-            nexora.projects_tab = ProjectsTab::Folders;
-        }
+    theme::top_down_left(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            if theme::tab_button(
+                ui,
+                "Мои файлы и проекты",
+                nexora.projects_tab == ProjectsTab::Files,
+                196.0,
+            )
+            .clicked()
+            {
+                nexora.projects_tab = ProjectsTab::Files;
+            }
+            if theme::tab_button(
+                ui,
+                "Craft Projects",
+                nexora.projects_tab == ProjectsTab::Craft,
+                144.0,
+            )
+            .clicked()
+            {
+                nexora.projects_tab = ProjectsTab::Craft;
+            }
+        });
     });
     ui.add_space(10.0);
 
     match nexora.projects_tab {
         ProjectsTab::Files => nexora.workspace_page(ui),
         ProjectsTab::Craft => nexora.craft_projects_page(ui),
-        ProjectsTab::Folders => nexora.architecture_page(ui),
     }
+}
+
+/// Одна строка текста с «…» через `Painter` внутри заданного прямоугольника (не двигает курсор карточки).
+fn paint_ws_line(ui: &egui::Ui, rect: egui::Rect, text: &str, size: f32, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(
+        egui::TextWrapMode::Truncate,
+        rect.width().max(1.0),
+    );
+    job.halign = egui::Align::LEFT;
+    job.justify = false;
+    let galley = ui.painter().layout_job(job);
+    let y = rect.center().y - galley.size().y * 0.5;
+    ui.painter()
+        .galley(egui::pos2(rect.left(), y), galley, color);
 }
 
 impl crate::Nexora {
     pub(crate) fn workspace_card(&mut self, ui: &mut egui::Ui, item: WorkspaceItem) {
-        let palette = crate::launcher_ui::Palette::dark();
+        let palette = theme::Palette::dark();
+        // Папки определяются строго по `path.is_dir()`.
+        let is_folder = item.path.is_dir();
+        let is_audio = !is_folder && is_audio_media_file(&item.path);
+        let full_name = item
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(item.kind.as_str())
+            .to_string();
+        let hover_info = format!("{}\n{}", full_name, item.path.display());
+
+        let glyph = if is_folder {
+            egui_phosphor::regular::FOLDER_OPEN
+        } else if is_audio {
+            egui_phosphor::regular::WAVEFORM
+        } else {
+            egui_phosphor::regular::VIDEO_CAMERA
+        };
+
+        let meta_text = if is_folder {
+            // Для папок размер никогда не выводится (никакого «0 Б»).
+            format!("{} · {}", item.kind, relative_time(item.modified))
+        } else {
+            format!(
+                "{} · {} · {}",
+                item.kind,
+                human_size(item.size),
+                relative_time(item.modified)
+            )
+        };
+
         let studio = self
             .settings
             .apps
             .iter()
             .find(|app| app.name == "NexoraStudio")
             .cloned();
-        let title = item
+        let studio_managed = studio
+            .as_ref()
+            .is_some_and(|app| is_managed_hub_binary(app, &self.paths));
+        let main_label = if is_folder {
+            "Открыть папку".to_string()
+        } else {
+            "Открыть в Studio".to_string()
+        };
+        let main_enabled = is_folder || studio_managed;
+        let main_tooltip = if is_folder {
+            format!(
+                "Открыть папку в файловом менеджере: {}",
+                item.path.display()
+            )
+        } else if studio_managed {
+            format!(
+                "Открыть файл в NexoraStudio (управляемая версия в Bin/): {}",
+                item.path.display()
+            )
+        } else {
+            "NexoraStudio (управляемый бинарник Hub в Bin/) сейчас не установлена — кнопка «Открыть в Studio» недоступна. Откройте файл через систему или покажите в папке из меню «⋯»."
+                .to_string()
+        };
+        let parent_dir = item
             .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("Файл")
-            .to_string();
-        egui::Frame::group(ui.style())
-            .fill(palette.sunken)
-            .stroke(egui::Stroke::new(1.0_f32, palette.line))
-            .corner_radius(10.0)
-            .inner_margin(13.0)
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| item.path.as_path())
+            .to_path_buf();
+        let path_for_self = item.path.clone();
+
+        let card_out = theme::card_frame(palette)
+            .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let glyph = if item.kind == "Аудиозапись" {
-                        egui_phosphor::regular::WAVEFORM
-                    } else if item.kind == "Запись экрана" {
-                        egui_phosphor::regular::VIDEO_CAMERA
-                    } else {
-                        egui_phosphor::regular::FOLDER_OPEN
-                    };
-                    ui.label(egui::RichText::new(glyph).size(24.0).color(palette.accent));
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(title).strong().color(palette.ink));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {} · {}",
-                                item.kind,
-                                human_size(item.size),
-                                relative_time(item.modified)
-                            ))
-                            .small()
-                            .color(palette.muted),
-                        );
-                    });
-                });
-                ui.add_space(5.0);
-                ui.label(
-                    egui::RichText::new(item.path.display().to_string())
-                        .small()
-                        .color(palette.accent),
+                // Внешний размер = inner + 24 (поля) + 2 (обводка 1px).
+                let inner_w = ui.available_width().max(1.0);
+                let r = ui
+                    .allocate_exact_size(egui::vec2(inner_w, 82.0), egui::Sense::hover())
+                    .0;
+                let x0 = r.left();
+                let y0 = r.top();
+
+                // Строка названия с маленьким значком типа слева.
+                let icon_pos = egui::pos2(x0 + 8.0, y0 + 11.0);
+                ui.painter().text(
+                    icon_pos,
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    egui::FontId::proportional(16.0),
+                    palette.accent,
                 );
-                ui.add_space(9.0);
-                ui.horizontal_wrapped(|ui| {
-                    let studio_managed = studio
-                        .as_ref()
-                        .is_some_and(|app| is_managed_hub_binary(app, &self.paths));
-                    if ui
-                        .add_enabled(
-                            studio_managed,
-                            egui::Button::new(format!(
-                                "{} Открыть в NexoraStudio (Bin/)",
-                                egui_phosphor::regular::FILM_REEL
-                            )),
-                        )
-                        .clicked()
-                    {
-                        if let Some(app) = studio.clone() {
-                            let _ = self.enqueue_job(Job::LaunchFile(app, item.path.clone()));
-                        }
-                    }
-                    if ui
-                        .button(format!(
-                            "{} Показать в папке",
-                            egui_phosphor::regular::FOLDER_OPEN
-                        ))
-                        .clicked()
-                    {
-                        let parent = if item.path.is_dir() {
-                            item.path.clone()
-                        } else {
-                            item.path.parent().unwrap_or(Path::new(".")).to_path_buf()
-                        };
-                        let _ = self.enqueue_job(Job::OpenPath(parent));
-                    }
-                });
+                paint_ws_line(
+                    ui,
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0 + 24.0, y0),
+                        egui::pos2(r.right(), y0 + 22.0),
+                    ),
+                    &full_name,
+                    13.5,
+                    palette.ink,
+                );
+                paint_ws_line(
+                    ui,
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0, y0 + 25.0),
+                        egui::pos2(r.right(), y0 + 44.0),
+                    ),
+                    &meta_text,
+                    11.5,
+                    palette.muted,
+                );
+
+                // Верхняя область показывает полное имя и путь в подсказке при наведении.
+                let header_hover = ui.interact(
+                    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(r.right(), y0 + 45.0)),
+                    ui.id().with(("ws_tip", path_for_self.as_os_str())),
+                    egui::Sense::hover(),
+                );
+                header_hover.on_hover_text(hover_info);
+
+                let menu_slot = egui::Rect::from_min_size(
+                    egui::pos2(r.right() - 42.0, y0 + 46.0),
+                    egui::vec2(42.0, theme::BUTTON_HEIGHT),
+                );
+                let main_rect = egui::Rect::from_min_max(
+                    egui::pos2(x0, y0 + 46.0),
+                    egui::pos2(menu_slot.left() - 8.0, y0 + 46.0 + theme::BUTTON_HEIGHT),
+                );
+                let main_clicked = {
+                    let mut btn_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("ws_main_btn", path_for_self.as_os_str()))
+                            .max_rect(main_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    let resp = theme::button(
+                        &mut btn_ui,
+                        &main_label,
+                        theme::ButtonStyle::Primary,
+                        main_enabled,
+                        main_rect.width(),
+                    )
+                    .on_hover_text(main_tooltip);
+                    resp.clicked()
+                };
+
+                let mut menu_action: u8 = 0;
+                {
+                    let mut menu_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("ws_menu_slot", path_for_self.as_os_str()))
+                            .max_rect(menu_slot)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    menu_ui.menu_button(
+                        egui::RichText::new("⋯").size(14.0).color(palette.ink),
+                        |menu_inner| {
+                            if menu_inner.button("Показать в папке").clicked() {
+                                menu_action = 1;
+                                menu_inner.close_menu();
+                            }
+                            if !is_folder
+                                && menu_inner.button("Открыть системным приложением").clicked()
+                            {
+                                menu_action = 2;
+                                menu_inner.close_menu();
+                            }
+                        },
+                    );
+                }
+
+                (main_clicked, menu_action)
             });
+
+        if card_out.inner.0 {
+            if is_folder {
+                let _ = self.enqueue_job(Job::OpenPath(path_for_self.clone()));
+            } else if let Some(app) = studio.clone() {
+                // Защита is_managed_hub_binary проверена и на кнопке, и повторно здесь перед постановкой LaunchFile.
+                if is_managed_hub_binary(&app, &self.paths) {
+                    let _ = self.enqueue_job(Job::LaunchFile(app, path_for_self.clone()));
+                } else {
+                    self.notice = "Открыть в Studio можно только управляемый бинарник NexoraStudio из папки Bin/ (внешние копии не используются)".to_string();
+                }
+            }
+        }
+        match card_out.inner.1 {
+            1 => {
+                let _ = self.enqueue_job(Job::OpenPath(parent_dir));
+            }
+            2 => {
+                let _ = self.enqueue_job(Job::OpenPath(path_for_self));
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn workspace_page(&mut self, ui: &mut egui::Ui) {
-        let palette = crate::launcher_ui::Palette::dark();
-        ui.add_space(10.0);
-        let mut refresh = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new("МОИ ФАЙЛЫ И ПРОЕКТЫ")
-                    .strong()
-                    .size(13.0)
-                    .color(palette.muted),
-            );
-            refresh = ui
-                .button(format!(
-                    "{} Обновить список",
-                    egui_phosphor::regular::ARROW_CLOCKWISE
-                ))
-                .clicked();
-        });
-        ui.label(egui::RichText::new("Это папки Nexora для проектов монтажа/медиа и записей экрана и звука — НЕ Craft Projects и НЕ данные OBS.").small().color(palette.muted));
-        ui.add_space(6.0);
-        let roots = workspace_roots(&self.paths);
-        for root in &roots {
-            let exists = if root.is_dir() {
-                "существует"
-            } else {
-                "не создана"
-            };
-            ui.label(
-                egui::RichText::new(format!("• {} ({})", root.display(), exists))
-                    .small()
-                    .monospace()
-                    .color(palette.accent),
-            );
-        }
-        ui.add(egui::Label::new(egui::RichText::new("В Projects/ сканируются папки проектов и медиа-форматы проектов (mp4, mov, mkv, wav, mlt, kdenlive и т.п.), а не документы. Документы и презентации WordCraft / PdfCraft / GridCraft / DeckCraft находятся в отдельной зоне — откройте вкладку «Craft Projects». Папки OBS Studio указаны в «Папках Nexora».").size(11.5).color(palette.muted)).wrap());
-        if ui.button("Перейти на вкладку «Craft Projects»").clicked() {
-            self.page = crate::ui::Tab::Projects;
-            self.projects_tab = crate::ui::ProjectsTab::Craft;
-        }
-        ui.add_space(10.0);
-        if (refresh || !self.workspace_scanned) && !self.workspace_loading {
-            if self.enqueue_job(Job::ScanWorkspace) {
-                self.workspace_loading = true;
-            }
-        }
-        if refresh {
-            self.notice = "Обновление списка файлов в Projects и Media…".into();
-        }
-        let mut items = self.workspace_cache.clone();
-        if !self.search.trim().is_empty() {
-            let query = self.search.to_lowercase();
-            items.retain(|item| {
-                item.path
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(query.as_str())
-            });
-        }
-        if items.is_empty() {
-            let message = if self.workspace_loading {
-                "Сканирование реальных папок Projects и Media…".into()
-            } else {
-                format!("Проектов и записей в папках выше пока нет. Hub показывает только реальные существующие файлы и не создаёт демо-файлы.")
-            };
-            ui.label(egui::RichText::new(message).color(palette.muted));
-        }
-        let columns = if ui.available_width() >= 680.0 { 2 } else { 1 };
-        crate::ui::theme::left_grid(ui, &items, columns, 16.0, 16.0, |cell_ui, item| {
-            self.workspace_card(cell_ui, item.clone());
-        });
-    }
-
-    pub(crate) fn architecture_page(&mut self, ui: &mut egui::Ui) {
-        let palette = crate::launcher_ui::Palette::dark();
-        ui.add_space(16.0);
-        ui.label(
-            egui::RichText::new("АРХИТЕКТУРА NEXORA")
-                .size(13.0)
-                .strong()
-                .color(palette.muted),
-        );
-        ui.add_space(12.0);
-        let entries = [("Apps", &self.paths.apps, "Клоны исходников (Git) тех сборок Hub, которые ставятся из исходного кода (не папка и не профиль самих программ)"), ("Bin", &self.paths.bin, "Управляемые бинарники Hub — только программы, которые Hub собрал или поставил сюда сам (сюда НЕ кладутся бинарники из ~/.local/bin)"), ("Projects", &self.paths.projects, "Рабочие папки проектов монтажа/медиа Nexora. Это НЕ Craft Projects и НЕ данные OBS!"), ("Media", &self.paths.media, "Записи экрана (Recordings) и звука (Audio) программ Nexora — не документы Craft и не конфиги OBS"), ("Config", &self.paths.config, "Реестр карточек (apps.json), настройки Hub и список дополнительных папок Craft (craft-folders.json)"), ("Logs", &self.paths.logs, "Журналы сборок и установок Hub")];
-        for (name, path, explanation) in entries {
-            egui::Frame::group(ui.style())
-                .fill(palette.sunken)
-                .stroke(egui::Stroke::new(1.0_f32, palette.line))
-                .corner_radius(9.0)
-                .inner_margin(14.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(egui_phosphor::regular::FOLDER_OPEN)
-                                .size(21.0)
-                                .color(palette.accent),
-                        );
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(name).strong());
-                            ui.label(
-                                egui::RichText::new(explanation)
-                                    .small()
-                                    .color(palette.muted),
-                            );
-                            ui.label(
-                                egui::RichText::new(path.display().to_string())
-                                    .small()
-                                    .monospace()
-                                    .color(palette.accent),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Открыть").clicked() {
-                                let _ = self.jobs.try_send(Job::OpenPath(path.to_path_buf()));
-                            }
-                        });
-                    });
-                });
-            ui.add_space(8.0);
-        }
-        ui.label(egui::RichText::new("Новые управляемые данные Hub хранятся в ~/.local/share/nexora. Старые папки (~/Nexora, ~/NexoraApps, ~/KadrixStudio, ~/NexoraStudio) не перемещаются и не удаляются; старые apps.json/settings.json только читаются, если новых файлов ещё нет.").small().color(palette.muted));
-
-        ui.add_space(20.0);
-        self.render_craft_zone_explainer_card(ui);
-
-        ui.add_space(20.0);
-        self.render_obs_original_data_card(ui);
-    }
-
-    pub(crate) fn render_craft_zone_explainer_card(&mut self, ui: &mut egui::Ui) {
-        let palette = crate::launcher_ui::Palette::dark();
-        let craft_root = craft_projects::craft_projects_root_runtime();
-        let is_fallback = dirs::document_dir().is_none();
-        let projects_path = self.paths.projects.clone();
-        let media_path = self.paths.media.clone();
-        egui::Frame::group(ui.style()).fill(palette.sunken).stroke(egui::Stroke::new(1.0_f32, palette.line_strong)).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
-            ui.label(egui::RichText::new("Craft Projects — третья зона (документы, таблицы, презентации)").size(14.0).strong().color(palette.accent));
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new("Три разные зоны, которые нельзя путать:").strong().size(12.0));
-            ui.add(egui::Label::new(egui::RichText::new(format!("1. «Мои файлы и проекты» (вкладка 1) — только рабочие папки Hub Projects ({}) и записи Media/Recordings и Media/Audio ({}). Здесь лежат видео-/аудио-проекты и записи программ Nexora, а НЕ документы и таблицы Craft.", projects_path.display(), media_path.display())).size(11.8).color(palette.muted)).wrap());
-            ui.add(egui::Label::new(egui::RichText::new(format!("2. Craft Projects (вкладка «Craft Projects») — настоящая зона документов, таблиц и презентаций в стандартном XDG-каталоге «Документы»: {}. Именно здесь программы Craft и пользователь ищут файлы `.docx`, `.odt`, `.pdf`, `.xlsx`, `.pptx`, `.deckcraft` и др.", craft_root.display())).size(11.8).color(palette.accent)).wrap());
-            ui.add(egui::Label::new(egui::RichText::new(format!("3. Папка исходников и сборки конкретной программы — Apps/<имя> (например {}), куда Hub клонирует Git-репозиторий для сборки в Bin/. Это код программы, а не пользовательские документы и не настройки приложения.", self.paths.apps.display())).size(11.8).color(palette.muted)).wrap());
-            if is_fallback {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(egui::RichText::new(format!("Сейчас используется ЗАПАСНОЙ путь {} (потому что `document_dir` системы не определена). Flatpak-манифесты Craft дают программам доступ к `xdg-documents` (`~/.config/user-dirs.dirs` или ~/Documents), поэтому в запасной папке внутри ~/.local/share пакеты Flatpak могут не видеть документы (нет права `--filesystem=home`).", craft_root.display())).size(11.2).color(palette.warning)).wrap());
-            } else {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(egui::RichText::new(format!("Сейчас определена стандартная папка «Документы» системы, поэтому Craft Projects размещается в {} — доступ к `xdg-documents` есть в официальных Flatpak-манифестах этих четырёх программ.", craft_root.display())).size(11.2).color(palette.success)).wrap());
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Перейти на вкладку «Craft Projects»").clicked() { self.page = crate::ui::Tab::Projects; self.projects_tab = crate::ui::ProjectsTab::Craft; }
-                if ui.add_enabled(craft_root.is_dir(), egui::Button::new("Открыть папку Craft Projects")).clicked() {
-                    let _ = self.enqueue_job(Job::OpenCraftExistingFolder(craft_root.clone()));
+        let palette = theme::Palette::dark();
+        theme::top_down_left(ui, |ui| {
+            let mut refresh = false;
+            ui.horizontal(|ui| {
+                if theme::button(
+                    ui,
+                    "Обновить список",
+                    theme::ButtonStyle::Outline,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    refresh = true;
+                }
+                if self.workspace_loading {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Обновляю список…")
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
                 }
             });
-        });
-    }
-
-    pub(crate) fn render_obs_original_data_card(&mut self, ui: &mut egui::Ui) {
-        let palette = crate::launcher_ui::Palette::dark();
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let main_config = home.join(".config/obs-studio");
-        let flatpak_config = home.join(".var/app/com.obsproject.Studio/config/obs-studio");
-        let candidates = craft_projects::obs_data_candidates(&home);
-        egui::Frame::group(ui.style()).fill(palette.sunken).stroke(egui::Stroke::new(1.0_f32, palette.line_strong)).corner_radius(10.0).inner_margin(15.0).show(ui, |ui| {
-            ui.label(egui::RichText::new("Данные оригинального OBS Studio (вне Craft Projects и «Моих файлов и проектов»)").size(14.0).strong().color(palette.warning));
-            ui.add_space(6.0);
-            ui.add(egui::Label::new(egui::RichText::new(format!("Официальный OBS Studio в нашем каталоге ставится из Flatpak Flathub `com.obsproject.Studio` (не из Craft Projects). У обычного пакета OBS на Linux настройки лежат в {config}/obs-studio (проверено по коду upstream OBS 33.0.3: libobs/util/platform-nix.c использует $XDG_CONFIG_HOME или ~/.config через os_get_config_path, а frontend/OBSApp.cpp запрашивает каталоги «obs-studio/basic», «obs-studio/basic/profiles», «obs-studio/basic/scenes» и файлы «obs-studio/global.ini», «obs-studio/user.ini»).", config = home.join(".config").display())).size(11.8).color(palette.muted)).wrap());
-            ui.add_space(5.0);
-            ui.add(egui::Label::new(egui::RichText::new("Профили (параметры кодирования и вывода) лежат в `basic/profiles`, коллекции сцен — в `basic/scenes` (`.json`), общие настройки — в `global.ini` и `user.ini` (и отдельные профили пользователя). Для Flatpak (`com.obsproject.Studio`) HOME песочницы находится в `~/.var/app/com.obsproject.Studio`, поэтому там пути повторяются под `config/obs-studio`.").size(11.8).color(palette.muted)).wrap());
             ui.add_space(8.0);
-            for path in &candidates {
-                let exists = path.is_dir();
-                let is_main = path == &main_config || path == &flatpak_config;
-                let label = if is_main { "каталог профилей, коллекций сцен, global.ini и настроек OBS" } else if path.file_name().and_then(|s| s.to_str()) == Some("profiles") { "профили OBS (basic/profiles)" } else { "коллекции сцен OBS (basic/scenes)" };
-                ui.horizontal_wrapped(|ui| {
-                    let badge = if exists { "Существует" } else { "Не найдено" };
-                    let badge_color = if exists { palette.success } else { palette.muted };
-                    ui.label(egui::RichText::new(badge).size(11.0).strong().color(badge_color));
-                    ui.label(egui::RichText::new(format!("— {} · {}", path.display(), label)).size(11.2).monospace().color(palette.muted));
-                    if ui.add_enabled(exists, egui::Button::new("Открыть в файловом менеджере").small()).clicked() {
-                        let _ = self.enqueue_job(Job::OpenPath(path.clone()));
-                    }
+
+            if (refresh || !self.workspace_scanned) && !self.workspace_loading {
+                if self.enqueue_job(Job::ScanWorkspace) {
+                    self.workspace_loading = true;
+                }
+            }
+            if refresh {
+                self.notice = "Обновление списка файлов в Projects и Media…".into();
+            }
+
+            let mut items = self.workspace_cache.clone();
+            if !self.search.trim().is_empty() {
+                let query = self.search.to_lowercase();
+                items.retain(|item| {
+                    item.path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(query.as_str())
                 });
             }
-            ui.add_space(8.0);
-            ui.add(egui::Label::new(egui::RichText::new("Hub ТОЛЬКО проверяет существование этих путей (`is_dir()`) и показывает их на экране, чтобы вы видели, где живёт ваш оригинальный OBS. Hub НИЧЕГО не перемещает, не копирует, не переименовывает и не импортирует оттуда в Craft Projects или «Мои файлы и проекты». Установка или запуск OBS из Flatpak использует штатные механизмы Flatpak (`flatpak install` и `flatpak run com.obsproject.Studio`), которые сами хранят свои данные в стандартном каталоге данных Flatpak.").size(11.5).color(palette.warning)).wrap());
+
+            if items.is_empty() {
+                let message = if self.workspace_loading {
+                    "Сканирование папок Projects и Media…"
+                } else {
+                    "Проектов и записей пока нет"
+                };
+                theme::card_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(message).size(13.0).color(palette.muted));
+                });
+            } else {
+                let columns = theme::grid_columns(ui.available_width());
+                theme::left_grid(ui, &items, columns, 16.0, 16.0, |cell_ui, item| {
+                    self.workspace_card(cell_ui, item.clone());
+                });
+            }
         });
     }
 
@@ -360,7 +356,7 @@ impl crate::Nexora {
                     self.craft_add_error.clear();
                     self.craft_add_open = true;
                 }
-                if ui.button("Отличие от Projects, Media и OBS («Папки Nexora»)").clicked() { self.page = crate::ui::Tab::Projects; self.projects_tab = crate::ui::ProjectsTab::Folders; }
+                if ui.button("Отличие от Projects, Media и OBS («Папки Nexora»)").clicked() { self.page = crate::ui::Tab::System; }
             });
         });
 
