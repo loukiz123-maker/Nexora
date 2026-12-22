@@ -10734,11 +10734,16 @@ mod tests {
             }
             for i in 0..rects.len() {
                 for j in (i + 1)..rects.len() {
+                    let a = rects[i];
+                    let b = rects[j];
+                    let separated = a.right() <= b.left()
+                        || b.right() <= a.left()
+                        || a.bottom() <= b.top()
+                        || b.bottom() <= a.top();
                     assert!(
-                        !rects[i].intersects(&rects[j]),
+                        separated,
                         "панель {outer_w}: элемент {i} {:?} пересекается с {j} {:?}",
-                        rects[i],
-                        rects[j]
+                        a, b
                     );
                 }
             }

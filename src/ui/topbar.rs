@@ -131,7 +131,7 @@ pub(crate) fn show_top(nexora: &mut Nexora, ctx: &egui::Context, palette: theme:
 
             // Бренд NEXORA (клик возвращает на «Приложения»).
             put_in_slot(ui, zones.brand, |b| {
-                let (rect, mut resp) = b.allocate_exact_size(
+                let (rect, resp) = b.allocate_exact_size(
                     egui::vec2(zones.brand.width(), 36.0),
                     egui::Sense::click(),
                 );
