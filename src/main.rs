@@ -8811,15 +8811,37 @@ impl eframe::App for Nexora {
         }
         if let Some(name) = self.show_logs.clone() {
             let mut open = true;
-            egui::Window::new(format!("Журнал сборки — {name}"))
+            egui::Window::new(format!("Журнал задач — {name}"))
                 .open(&mut open)
                 .default_size([760.0, 470.0])
                 .show(ctx, |ui| {
+                    if !self.logs.get(&name).is_some_and(|lines| !lines.is_empty()) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Строк журнала для «{name}» пока нет — журнал появится здесь после первого вывода задачи."
+                                ))
+                                .size(12.5)
+                                .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                        return;
+                    }
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             for line in self.logs.get(&name).into_iter().flatten() {
-                                ui.label(egui::RichText::new(line).monospace().size(12.0));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(palette.ink),
+                                    )
+                                    .wrap(),
+                                );
                             }
                         });
                 });
