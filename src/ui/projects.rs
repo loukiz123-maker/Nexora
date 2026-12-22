@@ -1,0 +1,681 @@
+use super::{theme, ProjectsTab};
+use crate::{
+    craft_projects, human_size, installation_status_label, is_archived_catalog_app,
+    is_audio_media_file, is_managed_hub_binary, relative_time, Job, WorkspaceItem,
+};
+
+use eframe::egui;
+use std::path::{Path, PathBuf};
+
+pub(crate) fn show(nexora: &mut crate::Nexora, ui: &mut egui::Ui) {
+    theme::top_down_left(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            if theme::tab_button(
+                ui,
+                "Мои файлы и проекты",
+                nexora.projects_tab == ProjectsTab::Files,
+                196.0,
+            )
+            .clicked()
+            {
+                nexora.projects_tab = ProjectsTab::Files;
+            }
+            if theme::tab_button(
+                ui,
+                "Craft Projects",
+                nexora.projects_tab == ProjectsTab::Craft,
+                144.0,
+            )
+            .clicked()
+            {
+                nexora.projects_tab = ProjectsTab::Craft;
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    match nexora.projects_tab {
+        ProjectsTab::Files => nexora.workspace_page(ui),
+        ProjectsTab::Craft => nexora.craft_projects_page(ui),
+    }
+}
+
+/// Одна строка текста с «…» через `Painter` внутри заданного прямоугольника (не двигает курсор карточки).
+fn paint_ws_line(ui: &egui::Ui, rect: egui::Rect, text: &str, size: f32, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_string(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping::from_wrap_mode_and_width(
+        egui::TextWrapMode::Truncate,
+        rect.width().max(1.0),
+    );
+    job.halign = egui::Align::LEFT;
+    job.justify = false;
+    let galley = ui.painter().layout_job(job);
+    let y = rect.center().y - galley.size().y * 0.5;
+    ui.painter()
+        .galley(egui::pos2(rect.left(), y), galley, color);
+}
+
+impl crate::Nexora {
+    pub(crate) fn workspace_card(&mut self, ui: &mut egui::Ui, item: WorkspaceItem) {
+        let palette = theme::Palette::dark();
+        // Папки определяются строго по `path.is_dir()`.
+        let is_folder = item.path.is_dir();
+        let is_audio = !is_folder && is_audio_media_file(&item.path);
+        let full_name = item
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(item.kind.as_str())
+            .to_string();
+        let hover_info = format!("{}\n{}", full_name, item.path.display());
+
+        let glyph = if is_folder {
+            egui_phosphor::regular::FOLDER_OPEN
+        } else if is_audio {
+            egui_phosphor::regular::WAVEFORM
+        } else {
+            egui_phosphor::regular::VIDEO_CAMERA
+        };
+
+        let meta_text = if is_folder {
+            // Для папок размер никогда не выводится (никакого «0 Б»).
+            format!("{} · {}", item.kind, relative_time(item.modified))
+        } else {
+            format!(
+                "{} · {} · {}",
+                item.kind,
+                human_size(item.size),
+                relative_time(item.modified)
+            )
+        };
+
+        let studio = self
+            .settings
+            .apps
+            .iter()
+            .find(|app| app.name == "NexoraStudio")
+            .cloned();
+        let studio_managed = studio
+            .as_ref()
+            .is_some_and(|app| is_managed_hub_binary(app, &self.paths));
+        let main_label = if is_folder {
+            "Открыть папку".to_string()
+        } else {
+            "Открыть в Studio".to_string()
+        };
+        let main_enabled = is_folder || studio_managed;
+        let main_tooltip = if is_folder {
+            format!(
+                "Открыть папку в файловом менеджере: {}",
+                item.path.display()
+            )
+        } else if studio_managed {
+            format!(
+                "Открыть файл в NexoraStudio (управляемая версия в Bin/): {}",
+                item.path.display()
+            )
+        } else {
+            "NexoraStudio (управляемый бинарник Hub в Bin/) сейчас не установлена — кнопка «Открыть в Studio» недоступна. Откройте файл через систему или покажите в папке из меню «⋯»."
+                .to_string()
+        };
+        let parent_dir = item
+            .path
+            .parent()
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| item.path.as_path())
+            .to_path_buf();
+        let path_for_self = item.path.clone();
+
+        let card_out = theme::card_frame(palette)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // Внешний размер = inner + 24 (поля) + 2 (обводка 1px).
+                let inner_w = ui.available_width().max(1.0);
+                let r = ui
+                    .allocate_exact_size(egui::vec2(inner_w, 82.0), egui::Sense::hover())
+                    .0;
+                let x0 = r.left();
+                let y0 = r.top();
+
+                // Строка названия с маленьким значком типа слева.
+                let icon_pos = egui::pos2(x0 + 8.0, y0 + 11.0);
+                ui.painter().text(
+                    icon_pos,
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    egui::FontId::proportional(16.0),
+                    palette.accent,
+                );
+                paint_ws_line(
+                    ui,
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0 + 24.0, y0),
+                        egui::pos2(r.right(), y0 + 22.0),
+                    ),
+                    &full_name,
+                    13.5,
+                    palette.ink,
+                );
+                paint_ws_line(
+                    ui,
+                    egui::Rect::from_min_max(
+                        egui::pos2(x0, y0 + 25.0),
+                        egui::pos2(r.right(), y0 + 44.0),
+                    ),
+                    &meta_text,
+                    11.5,
+                    palette.muted,
+                );
+
+                // Верхняя область показывает полное имя и путь в подсказке при наведении.
+                let header_hover = ui.interact(
+                    egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(r.right(), y0 + 45.0)),
+                    ui.id().with(("ws_tip", path_for_self.as_os_str())),
+                    egui::Sense::hover(),
+                );
+                header_hover.on_hover_text(hover_info);
+
+                let menu_slot = egui::Rect::from_min_size(
+                    egui::pos2(r.right() - 42.0, y0 + 46.0),
+                    egui::vec2(42.0, theme::BUTTON_HEIGHT),
+                );
+                let main_rect = egui::Rect::from_min_max(
+                    egui::pos2(x0, y0 + 46.0),
+                    egui::pos2(menu_slot.left() - 8.0, y0 + 46.0 + theme::BUTTON_HEIGHT),
+                );
+                let main_clicked = {
+                    let mut btn_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("ws_main_btn", path_for_self.as_os_str()))
+                            .max_rect(main_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    let resp = theme::button(
+                        &mut btn_ui,
+                        &main_label,
+                        theme::ButtonStyle::Primary,
+                        main_enabled,
+                        main_rect.width(),
+                    )
+                    .on_hover_text(main_tooltip);
+                    resp.clicked()
+                };
+
+                let mut menu_action: u8 = 0;
+                {
+                    let mut menu_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("ws_menu_slot", path_for_self.as_os_str()))
+                            .max_rect(menu_slot)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                    );
+                    menu_ui.menu_button(
+                        egui::RichText::new("⋯").size(14.0).color(palette.ink),
+                        |menu_inner| {
+                            if menu_inner.button("Показать в папке").clicked() {
+                                menu_action = 1;
+                                menu_inner.close_menu();
+                            }
+                            if !is_folder
+                                && menu_inner.button("Открыть системным приложением").clicked()
+                            {
+                                menu_action = 2;
+                                menu_inner.close_menu();
+                            }
+                        },
+                    );
+                }
+
+                (main_clicked, menu_action)
+            });
+
+        if card_out.inner.0 {
+            if is_folder {
+                let _ = self.enqueue_job(Job::OpenPath(path_for_self.clone()));
+            } else if let Some(app) = studio.clone() {
+                // Защита is_managed_hub_binary проверена и на кнопке, и повторно здесь перед постановкой LaunchFile.
+                if is_managed_hub_binary(&app, &self.paths) {
+                    let _ = self.enqueue_job(Job::LaunchFile(app, path_for_self.clone()));
+                } else {
+                    self.notice = "Открыть в Studio можно только управляемый бинарник NexoraStudio из папки Bin/ (внешние копии не используются)".to_string();
+                }
+            }
+        }
+        match card_out.inner.1 {
+            1 => {
+                let _ = self.enqueue_job(Job::OpenPath(parent_dir));
+            }
+            2 => {
+                let _ = self.enqueue_job(Job::OpenPath(path_for_self));
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn workspace_page(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::Palette::dark();
+        theme::top_down_left(ui, |ui| {
+            let mut refresh = false;
+            ui.horizontal(|ui| {
+                if theme::button(
+                    ui,
+                    "Обновить список",
+                    theme::ButtonStyle::Outline,
+                    true,
+                    0.0,
+                )
+                .clicked()
+                {
+                    refresh = true;
+                }
+                if self.workspace_loading {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Обновляю список…")
+                            .size(12.0)
+                            .color(palette.muted),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+
+            if (refresh || !self.workspace_scanned) && !self.workspace_loading {
+                if self.enqueue_job(Job::ScanWorkspace) {
+                    self.workspace_loading = true;
+                }
+            }
+            if refresh {
+                self.notice = "Обновление списка файлов в Projects и Media…".into();
+            }
+
+            let mut items = self.workspace_cache.clone();
+            if !self.search.trim().is_empty() {
+                let query = self.search.to_lowercase();
+                items.retain(|item| {
+                    item.path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(query.as_str())
+                });
+            }
+
+            if items.is_empty() {
+                let message = if self.workspace_loading {
+                    "Сканирование папок Projects и Media…"
+                } else {
+                    "Проектов и записей пока нет"
+                };
+                theme::card_frame(palette).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(message).size(13.0).color(palette.muted));
+                });
+            } else {
+                let columns = theme::grid_columns(ui.available_width());
+                theme::left_grid(ui, &items, columns, 16.0, 16.0, |cell_ui, item| {
+                    self.workspace_card(cell_ui, item.clone());
+                });
+            }
+        });
+    }
+
+    pub(crate) fn craft_projects_page(&mut self, ui: &mut egui::Ui) {
+        let palette = crate::launcher_ui::Palette::dark();
+        let craft_root = craft_projects::craft_projects_root_runtime();
+        let is_fallback = dirs::document_dir().is_none();
+        let registry = self.craft_registry.clone();
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("CRAFT PROJECTS").strong().size(14.0).color(palette.accent));
+            ui.label(egui::RichText::new("WordCraft · PdfCraft · GridCraft · DeckCraft — документы, таблицы и презентации (не Projects/ и не данные OBS)").size(12.0).color(palette.muted));
+        });
+        ui.add_space(8.0);
+
+        egui::Frame::group(ui.style()).fill(palette.sunken).inner_margin(14.0).corner_radius(10.0).show(ui, |ui| {
+            ui.label(egui::RichText::new(format!("Корень Craft Projects: {}", craft_root.display())).size(13.0).strong().monospace().color(palette.ink));
+            ui.label(egui::RichText::new("Корень папки документов Craft: <Documents>/Nexora/Craft Projects · четыре точные подпапки внутри: WordCraft, PdfCraft, GridCraft, DeckCraft. Они создаются ТОЛЬКО явной кнопкой ниже и только вместе с корнем Craft Projects (никогда в Projects/<Craft> и никогда автоматически при открытии вкладки).").size(11.8).color(palette.muted));
+            ui.label(egui::RichText::new(if is_fallback { "Запасной путь (системная папка «Документы» не определена; подробности ниже)" } else { "Папка XDG «Документы» системы (`dirs::document_dir()`)" }).size(11.5).color(palette.muted));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Создать папки Craft Projects").on_hover_text("Создаёт только корень Craft Projects и 4 подпапки (WordCraft, PdfCraft, GridCraft, DeckCraft) по этому явному нажатию").clicked() {
+                    let _ = self.enqueue_job(Job::CreateCraftFolders);
+                }
+                if ui.button("Обновить список файлов").clicked() {
+                    self.craft_loading = true;
+                    if !self.enqueue_job(Job::ScanCraftProjects) { self.craft_loading = false; }
+                }
+                if ui.add_enabled(craft_root.is_dir(), egui::Button::new("Открыть корень Craft Projects")).clicked() {
+                    let _ = self.enqueue_job(Job::OpenCraftExistingFolder(craft_root.clone()));
+                }
+                if ui.button("Добавить папку для программы Craft…").clicked() {
+                    self.craft_add_error.clear();
+                    self.craft_add_open = true;
+                }
+                if ui.button("Отличие от Projects, Media и OBS («Папки Nexora»)").clicked() { self.page = crate::ui::Tab::System; }
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.add(egui::Label::new(egui::RichText::new("Папки создаются ТОЛЬКО кнопкой «Создать папки Craft Projects» выше. При открытии вкладки, запуске программ и сканировании папки НЕ создаются. Файлы не перемещаются, не копируются и не переименовываются.").size(11.8).color(palette.muted)).wrap());
+
+        if is_fallback {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new("Внимание про Flatpak-доступ: у системы сейчас не определён каталог «Документы» (`dirs::document_dir()` вернул None), поэтому выбран запасной путь внутри каталога локальных данных Hub (`~/.local/share/nexora/Craft Projects`). В официальных Flatpak-манифестах WordCraft, PdfCraft, GridCraft и DeckCraft указан доступ `--filesystem=xdg-documents` (доступ к папке «Документы»), а НЕ к всему `~/.local/share` или `--filesystem=home`. Значит Flatpak-пакеты могут НЕ видеть файлы в запасной папке. Рекомендуется настроить системную папку «Документы» или добавить папку внутри Документов через кнопку «Добавить папку для программы Craft…». Hub права Flatpak сам не меняет.").size(11.6).color(palette.warning)).wrap());
+        } else {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(egui::RichText::new("Почему путь именно здесь: у всех четырёх Flatpak-манифестов Craft (`ai.storyteller.*`, проверено по файлам `packaging/linux/flatpak/*.yml` релизов WordCraft v0.21.0, PdfCraft v0.23.2, GridCraft v0.20.0, DeckCraft v0.20.0) есть разрешение `--filesystem=xdg-documents` (Flatpak имеет доступ к стандартной папке «Документы» пользователя). Поэтому выбран путь `<Документы>/Nexora/Craft Projects`.").size(11.4).color(palette.success)).wrap());
+        }
+
+        ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new("Четыре подпапки Craft Projects (реальное состояние на диске):")
+                .strong()
+                .size(13.0),
+        );
+        ui.add_space(6.0);
+        for (app_name, folder) in craft_projects::craft_subfolders(&craft_root) {
+            egui::Frame::group(ui.style())
+                .fill(palette.sunken)
+                .corner_radius(8.0)
+                .inner_margin(11.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let exists = folder.is_dir();
+                        let badge = if exists {
+                            "Существует"
+                        } else {
+                            "Ещё не создана"
+                        };
+                        let color = if exists {
+                            palette.success
+                        } else {
+                            palette.muted
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{app_name} — {badge}"))
+                                .strong()
+                                .color(color),
+                        );
+                        ui.label(
+                            egui::RichText::new(folder.display().to_string())
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.accent),
+                        );
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(craft_projects::craft_format_summary(&app_name))
+                                .size(11.2)
+                                .color(palette.muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(format!("Открыть папку {app_name}")).clicked() {
+                            let _ = self.enqueue_job(Job::OpenCraftExistingFolder(folder.clone()));
+                        }
+                        if ui
+                            .button(format!("Добавить другую папку для {app_name}…"))
+                            .clicked()
+                        {
+                            self.craft_add_app = app_name.clone();
+                            self.craft_add_path.clear();
+                            self.craft_add_error.clear();
+                            self.craft_add_open = true;
+                        }
+                        if let Some(craft_app_entry) = self
+                            .settings
+                            .apps
+                            .iter()
+                            .find(|a| a.name == app_name && !is_archived_catalog_app(a))
+                            .cloned()
+                        {
+                            if ui
+                                .button(format!("Карточка {app_name} (проверенный источник)"))
+                                .clicked()
+                            {
+                                let status = self
+                                    .states
+                                    .get(&app_name)
+                                    .map(|s| installation_status_label(&craft_app_entry, s.origin))
+                                    .unwrap_or("Не установлено");
+                                self.notice = format!(
+                                    "{}: {} · Источник: {}",
+                                    craft_app_entry.name, status, craft_app_entry.repo
+                                );
+                                self.search = app_name.clone();
+                                self.page = crate::ui::Tab::Apps;
+                                self.apps_filter = crate::ui::AppsFilter::All;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new("Как файл связан с программой Craft: только по папке (Craft Projects или ваша явно выбранная папка)")
+            .id_salt("craft_linking_rules")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new("Строгие правила без fallback по расширению: (1) файл строго ВНУТРИ одной из 4 подпапок <Documents>/Nexora/Craft Projects/{WordCraft, PdfCraft, GridCraft, DeckCraft} — принадлежит этой программе независимо от расширения (сама подпапка, сам корень Craft Projects и любой файл прямо в корне, например `craft_root/Отчёт.DOCX`, НЕ привязываются); (2) иначе файл строго ВНУТРИ папки, которую вы сами явно добавили для этой программы ниже в реестре (при вложенных папках побеждает самая вложенная — deepest wins; при равной глубине побеждает порядок WordCraft, PdfCraft, GridCraft, DeckCraft) — принадлежит этой программе.").size(12.0)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new("Вне этих папок расширение НИКОГДА не привязывает файл: `.csv`, `.odt`, `.docx`, `.pdf`, `.PPTX` (и верхний регистр), `.deckcraft` и любые другие расширения в ~/Downloads или произвольной папке НЕ создают связь с программой и возвращают «не привязан». Слова wordcraft, pdf, deck в имени файла также ничего не привязывают.").size(11.5).color(palette.warning)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Справочно — форматы диалога Open самих программ (это НЕ правило привязки): WordCraft (Open v0.21.0, {} расширений): {}.", craft_projects::craft_extensions("WordCraft").len(), craft_projects::craft_extensions("WordCraft").join(", "))).size(11.3).color(palette.muted)).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(format!("Справочно о форматах: GridCraft — {}; PdfCraft — только PDF (.pdf, формата `.pdfcraft` не существует); DeckCraft — нативный `.deckcraft` (application/x-deckcraft) и форматы PowerPoint ({}). Hub никогда не перемещает, не переименовывает, не копирует и не удаляет ваши файлы.", craft_projects::craft_extensions("GridCraft").join(", "), craft_projects::craft_extensions("DeckCraft").join(", "))).size(11.3).color(palette.muted)).wrap());
+            });
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Дополнительные папки, добавленные вами ({})",
+                registry.folders.values().map(Vec::len).sum::<usize>()
+            ))
+            .strong()
+            .size(13.0),
+        );
+        ui.add(egui::Label::new(egui::RichText::new(format!("Сохраняются только в файле {} (без изменения карточек каталога). Папки при добавлении не создаются, удаление записи из списка НЕ удаляет папку с диска.", craft_projects::craft_registry_file(&self.paths.config).display())).size(11.2).color(palette.muted)).wrap());
+        ui.add_space(4.0);
+        let mut any_registered = false;
+        for app_name in craft_projects::CRAFT_APP_NAMES {
+            let list = registry.list_for(app_name).to_vec();
+            for folder in list {
+                any_registered = true;
+                ui.horizontal_wrapped(|ui| {
+                    let dir_state = if folder.is_dir() {
+                        "папка существует"
+                    } else {
+                        "папки сейчас нет на диске"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{app_name}: {} ({})",
+                            folder.display(),
+                            dir_state
+                        ))
+                        .size(11.8)
+                        .color(palette.muted),
+                    );
+                    if ui.button("Открыть папку").clicked() {
+                        let _ = self.enqueue_job(Job::OpenCraftExistingFolder(folder.clone()));
+                    }
+                    if ui.button("Убрать из списка (не удаляя с диска)").clicked()
+                    {
+                        let _ = self.enqueue_job(Job::UnregisterCraftFolder(
+                            app_name.to_string(),
+                            folder.clone(),
+                        ));
+                    }
+                });
+            }
+        }
+        if !any_registered {
+            ui.add(egui::Label::new(egui::RichText::new("Вы пока не добавляли дополнительных папок. Если ваши документы лежат в другом месте (например в `~/Документы/Работа`), добавьте эту папку сюда — файлы останутся на месте.").size(11.5).color(palette.muted)).wrap());
+        }
+
+        ui.add_space(16.0);
+        if !self.craft_scanned && !self.craft_loading {
+            self.craft_loading = true;
+            if !self.enqueue_job(Job::ScanCraftProjects) {
+                self.craft_loading = false;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Реальные файлы ({})", self.craft_files.len()))
+                    .strong()
+                    .size(13.0),
+            );
+            if self.craft_loading {
+                ui.label(
+                    egui::RichText::new("сканирование…")
+                        .small()
+                        .color(palette.muted),
+                );
+            }
+        });
+        let mut files = self.craft_files.clone();
+        if !self.search.trim().is_empty() {
+            let q = self.search.to_lowercase();
+            files.retain(|item| item.path.to_string_lossy().to_lowercase().contains(&q));
+        }
+        if files.is_empty() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Файлов не найдено — папки и файлы НЕ создаются автоматически, демо-файлов на странице нет.").size(12.5).color(palette.muted));
+            ui.add(egui::Label::new(egui::RichText::new(format!("Проверены только существующие папки: {} (и 4 подпапки WordCraft, PdfCraft, GridCraft, DeckCraft внутри него), плюс папки, которые вы сами зарегистрировали выше. Остальные ваши диски и папки домашнего каталога не сканируются.", craft_root.display())).size(11.5).color(palette.muted)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Создать папки Craft Projects").clicked() {
+                    if self.enqueue_job(Job::CreateCraftFolders) {
+                        self.notice = "Создаются папки Craft Projects по вашему запросу…".into();
+                    }
+                }
+                if ui
+                    .button("Добавить существующую папку с документами…")
+                    .clicked()
+                {
+                    self.craft_add_error.clear();
+                    self.craft_add_open = true;
+                }
+            });
+        } else {
+            ui.add_space(6.0);
+            for item in files {
+                egui::Frame::group(ui.style())
+                    .fill(palette.sunken)
+                    .corner_radius(8.0)
+                    .inner_margin(11.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(item.app_name)
+                                    .strong()
+                                    .size(11.5)
+                                    .color(palette.accent),
+                            );
+                            let name = item
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("(файл)");
+                            ui.label(
+                                egui::RichText::new(name)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(palette.ink),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    human_size(item.size),
+                                    relative_time(item.modified)
+                                ))
+                                .size(11.0)
+                                .color(palette.muted),
+                            );
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(item.path.display().to_string())
+                                    .size(11.2)
+                                    .monospace()
+                                    .color(palette.accent),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Обнаружен при просмотре папки: {}",
+                                    item.origin_note
+                                ))
+                                .size(10.8)
+                                .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Открыть файл в программе по умолчанию").clicked()
+                            {
+                                let _ = self.enqueue_job(Job::OpenCraftFile(item.path.clone()));
+                            }
+                            if let Some(parent) = item.path.parent().map(Path::to_path_buf) {
+                                if ui.button("Открыть папку файла").clicked() {
+                                    let _ = self.enqueue_job(Job::OpenCraftExistingFolder(parent));
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        }
+    }
+
+    pub(crate) fn craft_add_dialog(&mut self, ctx: &egui::Context) {
+        let palette = crate::launcher_ui::Palette::dark();
+        let mut open = self.craft_add_open;
+        egui::Window::new("Добавить папку с документами для программы Craft").open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+            ui.label(egui::RichText::new("Выберите одну из четырёх программ Craft Projects:").strong().size(12.0));
+            ui.horizontal_wrapped(|ui| {
+                for name in craft_projects::CRAFT_APP_NAMES {
+                    ui.selectable_value(&mut self.craft_add_app, name.to_string(), name);
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(format!("Полный (абсолютный) путь к папке с файлами «{}»:", self.craft_add_app));
+            ui.add(egui::TextEdit::singleline(&mut self.craft_add_path).hint_text("/home/имя/Documents/Мои документы").desired_width(f32::INFINITY));
+            ui.add(egui::Label::new(egui::RichText::new("Папка НЕ создаётся, существующие файлы НЕ перемещаются и НЕ копируются — Hub только запомнит этот путь в своём файле списка папок (`craft-folders.json`) и будет показывать реальные файлы из этой папки на вкладке Craft Projects.").small().color(palette.muted)).wrap());
+            if !self.craft_add_error.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(&self.craft_add_error).color(palette.danger));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Добавить папку").clicked() {
+                    let trimmed = self.craft_add_path.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.craft_add_error = "Введите путь к папке.".into();
+                    } else if !Path::new(&trimmed).is_absolute() {
+                        self.craft_add_error = format!("Укажите абсолютный путь (начинается с `/`), а не относительный: {trimmed}");
+                    } else if trimmed.split(std::path::MAIN_SEPARATOR).any(|seg| seg == ".." || seg == ".") {
+                        self.craft_add_error = "Укажите путь без сегментов «.» и «..» — путь сохраняется строго таким, какой вы указали, без подмены на соседнюю папку.".into();
+                    } else if self.craft_add_app.is_empty() || !craft_projects::is_craft_app_name(&self.craft_add_app) {
+                        self.craft_add_error = "Выберите одно из четырёх приложений Craft.".into();
+                    } else if self.enqueue_job(Job::RegisterCraftFolder(self.craft_add_app.clone(), PathBuf::from(trimmed))) {
+                        self.craft_add_open = false;
+                    } else {
+                        self.craft_add_error = self.notice.clone();
+                    }
+                }
+                if ui.button("Отмена").clicked() { self.craft_add_open = false; }
+            });
+        });
+        if !open {
+            self.craft_add_open = false;
+        }
+    }
+}
