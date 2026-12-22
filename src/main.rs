@@ -7221,7 +7221,10 @@ fn process_job(
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
                         .stderr(Stdio::null());
-                    match spawn_reaped(command) {
+                    match spawn_in_scope(
+                        command,
+                        launch_scope_target_for_app(&app, Some(app_id.as_str())),
+                    ) {
                         Ok(()) => {
                             let _ = events.send(Event::Finished(app.name.clone(), true, format!("Официальное приложение Flatpak запущено через flatpak run {app_id}; оно работает независимо от Nexora")));
                         }
@@ -7288,7 +7291,7 @@ fn process_job(
             if let Some(cwd) = launch_working_dir(&candidate_cwd, &home) {
                 command.current_dir(cwd);
             }
-            match spawn_reaped(command) {
+            match spawn_in_scope(command, launch_scope_target_for_app(&app, None)) {
                 Ok(()) => {
                     let _ = events.send(Event::Finished(app.name.clone(), true, format!("Программа открыта из источника карточки ({}); она работает независимо от Hub", binary.display())));
                 }
@@ -7343,7 +7346,7 @@ fn process_job(
             if let Some(cwd) = open_existing_directory(file.parent().unwrap_or(&home), &home) {
                 command.current_dir(cwd);
             }
-            match spawn_reaped(command) {
+            match spawn_in_scope(command, launch_scope_target_for_app(&app, None)) {
                 Ok(()) => {
                     let _ = events.send(Event::Notice(format!(
                         "Файл открыт в {} (из папки Bin/ Hub)",
@@ -10173,6 +10176,773 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+// --- Запуск приложений карточек в отдельных transient scopes systemd (для KDE System Monitor) ---
+// KDE System Monitor (Overview / Applications, libksysguard ApplicationDataModel над CGroupDataModel)
+// ищет под `/user.slice/user-<uid>.slice/user@<uid>.service` cgroup-директории `app-*.scope` (либо
+// `app-flatpak-*.scope`), извлекает из имени `appId` (с раскрытием `\xHH` через unescapeName) и берёт
+// имя и иконку из `KService::serviceByMenuId(appId + ".desktop")`.
+// Поэтому запускаем дочерний процесс карточки напрямую (тот же Command, без sh -c и без смены argv[0]),
+// но удерживаем его на барьере в `pre_exec` ДО `exec`, пока вызывающий поток передаёт его PID в
+// `StartTransientUnit` на сессионной шине пользователя (`Slice="app.slice"`, `mode="fail"`) — так же,
+// как KIO ScopedProcessRunner. Если шина/systemd/polkit недоступны или ответа нет до таймаута, барьер
+// безусловно снимается: приложение стартует один раз как раньше, не перезапускается и не убивается.
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaunchScopeTarget {
+    app_id: String,
+    is_flatpak: bool,
+    description: String,
+}
+
+fn launch_scope_target_for_app(app: &AppEntry, flatpak_id: Option<&str>) -> LaunchScopeTarget {
+    match flatpak_id.filter(|id| !id.trim().is_empty()) {
+        Some(id) => LaunchScopeTarget {
+            app_id: id.to_string(),
+            is_flatpak: true,
+            description: app.name.clone(),
+        },
+        None => LaunchScopeTarget {
+            app_id: desktop_stem(app),
+            is_flatpak: false,
+            description: app.name.clone(),
+        },
+    }
+}
+
+// Точный порт KProcessRunner::escapeUnitName / systemd-экранирования имён юнитов по байтам UTF-8:
+// без экранирования остаются только A-Za-z0-9, ':', '_', '.', остальные байты пишутся как \xHH (нижний hex).
+// Дефисы внутри идентификатора (`nexora-studio`) превращаются в `\x2d`, поэтому regex libksysguard
+// `[^-]+` не разрывает appId, а unescapeName после захвата снова возвращает `nexora-studio`.
+fn escape_unit_name(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b':' | b'_' | b'.' => out.push(byte as char),
+            _ => {
+                out.push_str("\\x");
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn launch_scope_unit_name(app_id: &str, is_flatpak: bool, suffix_hex: &str) -> String {
+    let escaped = escape_unit_name(app_id);
+    if is_flatpak {
+        format!("app-flatpak-{escaped}-{suffix_hex}.scope")
+    } else {
+        format!("app-{escaped}-{suffix_hex}.scope")
+    }
+}
+
+// Аналог QUuid::createUuid().toString(QUuid::Id128) из KIO: 32 символа строчного hex без дефисов.
+fn random_unit_suffix() -> String {
+    if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
+        let hex: String = text
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex.len() == 32 {
+            return hex;
+        }
+    }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    let mut state = nanos ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ pid.rotate_left(17);
+    let mix = |s: &mut u64| {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    format!("{:016x}{:016x}", mix(&mut state), mix(&mut state))
+}
+
+fn dbus_pad(buf: &mut Vec<u8>, alignment: usize) {
+    let rem = buf.len() % alignment;
+    if rem != 0 {
+        buf.resize(buf.len() + (alignment - rem), 0);
+    }
+}
+
+fn dbus_write_u32_le(buf: &mut Vec<u8>, value: u32) {
+    dbus_pad(buf, 4);
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+fn dbus_write_string_le(buf: &mut Vec<u8>, value: &str) {
+    dbus_write_u32_le(buf, value.len() as u32);
+    buf.extend_from_slice(value.as_bytes());
+    buf.push(0);
+}
+
+fn dbus_write_signature(buf: &mut Vec<u8>, sig: &str) {
+    buf.push(sig.len() as u8);
+    buf.extend_from_slice(sig.as_bytes());
+    buf.push(0);
+}
+
+fn dbus_push_header_entry_s(hf: &mut Vec<u8>, code: u8, sig: &str, value: &str) {
+    dbus_pad(hf, 8);
+    hf.push(code);
+    dbus_write_signature(hf, sig);
+    match sig {
+        "o" | "s" => dbus_write_string_le(hf, value),
+        "g" => dbus_write_signature(hf, value),
+        _ => {}
+    }
+}
+
+fn dbus_method_call_bytes(
+    serial: u32,
+    path: &str,
+    interface: &str,
+    member: &str,
+    destination: &str,
+    body_sig: &str,
+    body: Vec<u8>,
+) -> Vec<u8> {
+    let mut hf = Vec::with_capacity(160);
+    dbus_push_header_entry_s(&mut hf, 1, "o", path);
+    dbus_push_header_entry_s(&mut hf, 2, "s", interface);
+    dbus_push_header_entry_s(&mut hf, 3, "s", member);
+    dbus_push_header_entry_s(&mut hf, 6, "s", destination);
+    if !body_sig.is_empty() {
+        dbus_push_header_entry_s(&mut hf, 8, "g", body_sig);
+    }
+
+    let mut msg = Vec::with_capacity(16 + hf.len() + body.len() + 16);
+    msg.push(b'l');
+    msg.push(1);
+    msg.push(0);
+    msg.push(1);
+    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&serial.to_le_bytes());
+    msg.extend_from_slice(&(hf.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&hf);
+    while msg.len() % 8 != 0 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&body);
+    msg
+}
+
+fn hello_method_call_bytes(serial: u32) -> Vec<u8> {
+    dbus_method_call_bytes(
+        serial,
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        "org.freedesktop.DBus",
+        "",
+        Vec::new(),
+    )
+}
+
+fn prop_s_entry(buf: &mut Vec<u8>, key: &str, value: &str) {
+    dbus_pad(buf, 8);
+    dbus_write_string_le(buf, key);
+    dbus_write_signature(buf, "s");
+    dbus_write_string_le(buf, value);
+}
+
+fn start_transient_unit_call_bytes(
+    serial: u32,
+    unit_name: &str,
+    description: &str,
+    pids: &[u32],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(192);
+    dbus_write_string_le(&mut body, unit_name);
+    dbus_write_string_le(&mut body, "fail");
+
+    // a(sv) properties: длина данных в байтах, затем добивка до 8 и пары (string, variant).
+    dbus_pad(&mut body, 4);
+    let props_len_pos = body.len();
+    body.extend_from_slice(&0u32.to_le_bytes());
+    dbus_pad(&mut body, 8);
+    let props_data_start = body.len();
+
+    prop_s_entry(&mut body, "Slice", "app.slice");
+    prop_s_entry(&mut body, "Description", description);
+
+    dbus_pad(&mut body, 8);
+    dbus_write_string_le(&mut body, "PIDs");
+    dbus_write_signature(&mut body, "au");
+    dbus_pad(&mut body, 4);
+    let pids_bytes = (pids.len() as u32).saturating_mul(4);
+    body.extend_from_slice(&pids_bytes.to_le_bytes());
+    for &pid in pids {
+        body.extend_from_slice(&pid.to_le_bytes());
+    }
+
+    let props_len = (body.len() - props_data_start) as u32;
+    body[props_len_pos..props_len_pos + 4].copy_from_slice(&props_len.to_le_bytes());
+
+    // a(sa(sv)) aux — пустой массив.
+    dbus_pad(&mut body, 4);
+    body.extend_from_slice(&0u32.to_le_bytes());
+    dbus_pad(&mut body, 8);
+
+    dbus_method_call_bytes(
+        serial,
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "org.freedesktop.systemd1",
+        "ssa(sv)a(sa(sv))",
+        body,
+    )
+}
+
+struct DbusFrameMeta {
+    msg_type: u8,
+    reply_serial: Option<u32>,
+    error_name: Option<String>,
+    error_message: Option<String>,
+}
+
+// Читает ровно один кадр D-Bus из потока и не поглощает байты следующего кадра.
+fn read_dbus_frame<R: std::io::Read>(reader: &mut R) -> std::io::Result<Vec<u8>> {
+    let mut fixed = [0u8; 16];
+    reader.read_exact(&mut fixed)?;
+    let little = fixed[0] != b'B';
+    let read_u32 = |pos: usize| {
+        let bytes = [fixed[pos], fixed[pos + 1], fixed[pos + 2], fixed[pos + 3]];
+        if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    };
+    let body_len = read_u32(4) as usize;
+    let fields_len = read_u32(12) as usize;
+    if fields_len > 1_048_576 || body_len > 16_777_216 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "D-Bus message exceeds size limit",
+        ));
+    }
+    let header_end = 16usize + fields_len;
+    let body_offset = (header_end + 7) & !7;
+    let total_len = body_offset + body_len;
+    let mut buf = vec![0u8; total_len.max(16)];
+    buf[..16].copy_from_slice(&fixed);
+    if total_len > 16 {
+        reader.read_exact(&mut buf[16..total_len])?;
+    }
+    Ok(buf)
+}
+
+fn parse_dbus_frame_meta(buf: &[u8]) -> Result<DbusFrameMeta, String> {
+    if buf.len() < 16 {
+        return Err("D-Bus frame shorter than fixed header".into());
+    }
+    let little = match buf[0] {
+        b'l' => true,
+        b'B' => false,
+        _ => return Err("D-Bus frame has invalid endianness byte".into()),
+    };
+    let read_u32_at = |pos: usize| -> Result<u32, String> {
+        if pos + 4 > buf.len() {
+            return Err("D-Bus u32 read out of bounds".into());
+        }
+        let b4 = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        Ok(if little {
+            u32::from_le_bytes(b4)
+        } else {
+            u32::from_be_bytes(b4)
+        })
+    };
+    let fields_len = read_u32_at(12)? as usize;
+    let fields_end = 16usize
+        .checked_add(fields_len)
+        .ok_or_else(|| "D-Bus header length overflow".to_string())?;
+    if fields_end > buf.len() {
+        return Err("D-Bus header fields array exceeds buffer".into());
+    }
+
+    let mut reply_serial = None;
+    let mut error_name = None;
+    let mut body_is_string = false;
+    let mut pos = 16usize;
+    while pos < fields_end {
+        pos = (pos + 7) & !7;
+        if pos >= fields_end {
+            break;
+        }
+        let code = buf[pos];
+        pos += 1;
+        if pos >= fields_end {
+            return Err("Truncated header field variant signature".into());
+        }
+        let sig_len = buf[pos] as usize;
+        pos += 1;
+        if pos + sig_len + 1 > fields_end {
+            return Err("Header field variant signature out of bounds".into());
+        }
+        let sig = &buf[pos..pos + sig_len];
+        pos += sig_len + 1;
+        match sig {
+            b"u" => {
+                pos = (pos + 3) & !3;
+                let val = read_u32_at(pos)?;
+                if code == 5 {
+                    reply_serial = Some(val);
+                }
+                pos += 4;
+            }
+            b"s" | b"o" => {
+                pos = (pos + 3) & !3;
+                let len = read_u32_at(pos)? as usize;
+                pos += 4;
+                if pos + len + 1 > fields_end {
+                    return Err("Header field string out of bounds".into());
+                }
+                if code == 4 {
+                    error_name = Some(String::from_utf8_lossy(&buf[pos..pos + len]).into_owned());
+                }
+                pos += len + 1;
+            }
+            b"g" => {
+                if pos >= fields_end {
+                    return Err("Header field g value out of bounds".into());
+                }
+                let val_len = buf[pos] as usize;
+                if pos + 1 + val_len + 1 > fields_end {
+                    return Err("Header field g value length out of bounds".into());
+                }
+                if code == 8 && &buf[pos + 1..pos + 1 + val_len] == b"s" {
+                    body_is_string = true;
+                }
+                pos += 1 + val_len + 1;
+            }
+            _ => return Err("Unsupported D-Bus header field variant type".into()),
+        }
+    }
+
+    let mut error_message = None;
+    let body_offset = (fields_end + 7) & !7;
+    if body_is_string && body_offset + 4 <= buf.len() {
+        let len = read_u32_at(body_offset)? as usize;
+        if body_offset + 4 + len <= buf.len() {
+            error_message = Some(
+                String::from_utf8_lossy(&buf[body_offset + 4..body_offset + 4 + len]).into_owned(),
+            );
+        }
+    }
+
+    Ok(DbusFrameMeta {
+        msg_type: buf[1],
+        reply_serial,
+        error_name,
+        error_message,
+    })
+}
+
+// SASL EXTERNAL внешнего uid (uid 1000 -> ASCII "1000" -> hex "31303030").
+fn external_uid_hex(uid: u32) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(16);
+    for &byte in uid.to_string().as_bytes() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn percent_decode_address_value(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(unix)]
+fn current_effective_uid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid — простой вызов без параметров и побочных эффектов, возвращающий euid процесса.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn session_bus_socket_candidates() -> Vec<std::path::PathBuf> {
+    let mut list: Vec<std::path::PathBuf> = Vec::new();
+    fn push_unique(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+        if path.is_absolute() && !list.contains(&path) {
+            list.push(path);
+        }
+    }
+
+    if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        for entry in address.split(';') {
+            if let Some(params) = entry.trim().strip_prefix("unix:") {
+                for kv in params.split(',') {
+                    if let Some(path_value) = kv.strip_prefix("path=") {
+                        let decoded = percent_decode_address_value(path_value);
+                        if !decoded.is_empty() {
+                            push_unique(&mut list, std::path::PathBuf::from(decoded));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.trim().is_empty() {
+            push_unique(&mut list, std::path::PathBuf::from(xdg.trim()).join("bus"));
+        }
+    }
+    push_unique(
+        &mut list,
+        std::path::PathBuf::from(format!("/run/user/{}/bus", current_effective_uid())),
+    );
+    list
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct ScopeBusOptions {
+    session_sockets: Vec<std::path::PathBuf>,
+    uid: u32,
+    timeout: std::time::Duration,
+    total_timeout: std::time::Duration,
+}
+
+#[cfg(unix)]
+impl ScopeBusOptions {
+    fn production() -> Self {
+        ScopeBusOptions {
+            session_sockets: session_bus_socket_candidates(),
+            uid: current_effective_uid(),
+            timeout: std::time::Duration::from_millis(800),
+            total_timeout: std::time::Duration::from_millis(1600),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_auth_line_bytes(stream: &mut std::os::unix::net::UnixStream) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut line = Vec::with_capacity(64);
+    let mut one = [0u8; 1];
+    while line.len() < 1024 {
+        stream
+            .read_exact(&mut one)
+            .map_err(|e| format!("D-Bus auth read failed: {e}"))?;
+        line.push(one[0]);
+        if line.len() >= 2 && line[line.len() - 2] == b'\r' && line[line.len() - 1] == b'\n' {
+            line.truncate(line.len() - 2);
+            return Ok(line);
+        }
+    }
+    Err("D-Bus auth reply line too long".into())
+}
+
+#[cfg(unix)]
+fn apply_remaining_bus_timeout(
+    stream: &std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+    cap: std::time::Duration,
+) -> Result<(), String> {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return Err("Превышен общий таймаут регистрации scope".into());
+    }
+    let remaining = (deadline - now).min(cap);
+    let remaining = remaining.max(std::time::Duration::from_millis(20));
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|e| format!("set read timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sasl_external_auth_on_stream(
+    stream: &mut std::os::unix::net::UnixStream,
+    uid: u32,
+    deadline: std::time::Instant,
+    cap: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    apply_remaining_bus_timeout(stream, deadline, cap)?;
+    let auth = format!("\0AUTH EXTERNAL {}\r\n", external_uid_hex(uid));
+    stream
+        .write_all(auth.as_bytes())
+        .map_err(|e| format!("D-Bus AUTH write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("D-Bus AUTH flush failed: {e}"))?;
+    let line = read_auth_line_bytes(stream)?;
+    if !line.starts_with(b"OK ") && line.as_slice() != b"OK" {
+        return Err(format!(
+            "D-Bus отклонила EXTERNAL auth: {}",
+            String::from_utf8_lossy(&line)
+        ));
+    }
+    apply_remaining_bus_timeout(stream, deadline, cap)?;
+    stream
+        .write_all(b"BEGIN\r\n")
+        .map_err(|e| format!("D-Bus BEGIN write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("D-Bus BEGIN flush failed: {e}"))
+}
+
+#[cfg(unix)]
+fn wait_dbus_method_return(
+    stream: &mut std::os::unix::net::UnixStream,
+    expected_serial: u32,
+    deadline: std::time::Instant,
+    cap: std::time::Duration,
+) -> Result<(), String> {
+    for _ in 0..64 {
+        apply_remaining_bus_timeout(stream, deadline, cap)?;
+        let frame = read_dbus_frame(stream).map_err(|e| format!("D-Bus read reply failed: {e}"))?;
+        let meta =
+            parse_dbus_frame_meta(&frame).map_err(|e| format!("D-Bus reply parse failed: {e}"))?;
+        if meta.reply_serial != Some(expected_serial) {
+            continue;
+        }
+        if meta.msg_type == 2 {
+            return Ok(());
+        }
+        if meta.msg_type == 3 {
+            let text = match (&meta.error_name, &meta.error_message) {
+                (Some(name), Some(msg)) => format!("{name}: {msg}"),
+                (Some(name), None) => name.clone(),
+                (None, Some(msg)) => msg.clone(),
+                (None, None) => "D-Bus error without details".to_string(),
+            };
+            return Err(text);
+        }
+    }
+    Err("D-Bus шина не вернула ожидаемый ответ".into())
+}
+
+#[cfg(unix)]
+fn exchange_start_transient_unit(
+    stream: &mut std::os::unix::net::UnixStream,
+    uid: u32,
+    start_deadline: std::time::Instant,
+    per_op_timeout: std::time::Duration,
+    unit_name: &str,
+    description: &str,
+    pid: u32,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    sasl_external_auth_on_stream(stream, uid, start_deadline, per_op_timeout)?;
+
+    // Сессионная message bus (как у KIO ScopedProcessRunner) требует Hello перед вызовом методов.
+    apply_remaining_bus_timeout(stream, start_deadline, per_op_timeout)?;
+    stream
+        .write_all(&hello_method_call_bytes(1))
+        .map_err(|e| format!("D-Bus Hello write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("D-Bus Hello flush failed: {e}"))?;
+    wait_dbus_method_return(stream, 1, start_deadline, per_op_timeout)?;
+
+    let request = start_transient_unit_call_bytes(2, unit_name, description, &[pid]);
+    apply_remaining_bus_timeout(stream, start_deadline, per_op_timeout)?;
+    stream
+        .write_all(&request)
+        .map_err(|e| format!("D-Bus StartTransientUnit write failed: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("D-Bus StartTransientUnit flush failed: {e}"))?;
+    wait_dbus_method_return(stream, 2, start_deadline, per_op_timeout)
+}
+
+// Одна попытка создать scope на сессионной шине. Кандидатный путь переключается только если
+// `UnixStream::connect` не удался; после установленного соединения исход попытки один, чтобы
+// не переносить один и тот же PID между несколькими scope подряд.
+#[cfg(unix)]
+fn register_child_scope_via_dbus(
+    pid: u32,
+    target: &LaunchScopeTarget,
+    bus: &ScopeBusOptions,
+) -> Result<(), String> {
+    if target.app_id.trim().is_empty() || pid == 0 {
+        return Err("Пустой app_id или PID для scope".into());
+    }
+    let unit_name =
+        launch_scope_unit_name(&target.app_id, target.is_flatpak, &random_unit_suffix());
+    let deadline = std::time::Instant::now() + bus.total_timeout;
+    let mut last_err = "Пользовательская D-Bus шина systemd не найдена".to_string();
+    for socket_path in &bus.session_sockets {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        match std::os::unix::net::UnixStream::connect(socket_path) {
+            Ok(mut stream) => {
+                return exchange_start_transient_unit(
+                    &mut stream,
+                    bus.uid,
+                    deadline,
+                    bus.timeout,
+                    &unit_name,
+                    &target.description,
+                    pid,
+                );
+            }
+            Err(e) => {
+                last_err = format!("connect {}: {e}", socket_path.display());
+            }
+        }
+    }
+    Err(last_err)
+}
+
+// Держит ребёнка на барьере `pre_exec` до exec, пока вызывающий поток передаёт его PID в свой scope.
+// Важные инварианты:
+// 1) `command.spawn()` исполняется в отдельном потоке, потому что std ожидает закрытия exec-error-pipe
+//    (закрытия pre_exec/exec) и иначе однопоточный вызов `spawn` с заблокированным pre_exec завис бы.
+// 2) Управляющий поток читает PID ребёнка с `UnixStream`, пытается зарегистрировать scope внутри
+//    изолированного замыкания (`?` не выходит из него раньше времени) и ЗАТЕМ БЕЗУСЛОВНО записывает
+//    1 байт-разрешение в `parent_end` и делает `drop(parent_end)` — ребёнок в `pre_exec` пробуждается
+//    от `read` и продолжает обычный `exec` ровно один раз. Байт надёжнее одного только EOF при
+//    параллельных запусках из разных потоков: чужой дочерний процесс, форкнутый позже, мог унаследовать
+//    наш fd и держать его до своего exec (CLOEXEC), но на получение байта это уже не влияет.
+// 3) Процесс не убивается и не запускается повторно при любой ошибке D-Bus/systemd или таймауте.
+#[cfg(unix)]
+fn spawn_command_in_scope_child(
+    mut command: std::process::Command,
+    target: &LaunchScopeTarget,
+    bus: &ScopeBusOptions,
+) -> std::io::Result<std::process::Child> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    extern "C" {
+        fn close(fd: i32) -> i32;
+        fn getpid() -> i32;
+    }
+
+    let (mut parent_end, mut child_end) = match std::os::unix::net::UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(_) => return command.spawn(),
+    };
+    let parent_fd = parent_end.as_raw_fd();
+
+    // SAFETY: pre_exec выполняется в дочернем процессе сразу после fork до exec.
+    // Внутри используем только async-signal-safe системные вызовы close/write/read/getpid без
+    // обращения к аллокаторам, мьютексам или stdio буферам родителя.
+    unsafe {
+        command.pre_exec(move || {
+            close(parent_fd);
+            let pid_bytes = getpid().to_le_bytes();
+            let mut off = 0usize;
+            while off < 4 {
+                match child_end.write(&pid_bytes[off..]) {
+                    Ok(n) if n > 0 => off += n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    _ => break,
+                }
+            }
+            let mut b = [0u8; 1];
+            loop {
+                match child_end.read(&mut b) {
+                    Ok(_) => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            Ok(())
+        });
+    }
+
+    let (spawn_tx, spawn_rx) = std::sync::mpsc::channel::<std::io::Result<std::process::Child>>();
+    std::thread::spawn(move || {
+        // `command` живёт в этом потоке до завершения `command.spawn()`, поэтому `child_end`
+        // остаётся открытым для ребёнка на протяжении всего барьера.
+        let result = command.spawn();
+        let _ = spawn_tx.send(result);
+    });
+
+    let _ = parent_end.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut pid_bytes = [0u8; 4];
+    if parent_end.read_exact(&mut pid_bytes).is_ok() {
+        let child_pid = u32::from_le_bytes(pid_bytes);
+        if child_pid != 0 {
+            let _ = (|| -> Result<(), String> {
+                register_child_scope_via_dbus(child_pid, target, bus)?;
+                Ok(())
+            })();
+        }
+    }
+    // Барьер открывается всегда — и после Ok, и после Err/таймаута D-Bus, и после таймаута чтения PID.
+    // Отправляем явный байт разрешения (не полагаемся только на EOF закрытия сокета, чтобы унаследованные
+    // дескрипторы при одновременных fork() в соседних потоках не задерживали выпуск этого ребёнка).
+    let _ = parent_end.write(&[1u8]);
+    drop(parent_end);
+
+    match spawn_rx.recv() {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "Поток запуска приложения карточки завершился аварийно",
+        )),
+    }
+}
+
+// Продовая обёртка для Job::Launch (Flatpak и бинарные карточки) и Job::LaunchFile:
+// сигнатура и поведение обработки ошибок идентичны `spawn_reaped`, меняется только способ вызова
+// `command.spawn()` — с попыткой поместить PID ребёнка в отдельный `app-*.scope` до его `exec`.
+#[cfg(unix)]
+fn spawn_in_scope(
+    command: std::process::Command,
+    target: LaunchScopeTarget,
+) -> std::io::Result<()> {
+    let bus = ScopeBusOptions::production();
+    let mut child = spawn_command_in_scope_child(command, &target, &bus)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn spawn_in_scope(
+    mut command: std::process::Command,
+    _target: LaunchScopeTarget,
+) -> std::io::Result<()> {
+    let mut child = command.spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -13180,5 +13950,1002 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    // --- Новые тесты: отдельные scope процессов карточек и имена для KDE System Monitor ---
+
+    fn scope_test_hex(s: &str) -> Vec<u8> {
+        assert_eq!(s.len() % 2, 0, "hex vector must have even length");
+        let nib = |b: u8| -> u8 {
+            match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => panic!("invalid hex byte {b}"),
+            }
+        };
+        s.as_bytes()
+            .chunks(2)
+            .map(|pair| (nib(pair[0]) << 4) | nib(pair[1]))
+            .collect()
+    }
+
+    struct ScopeTestReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> ScopeTestReader<'a> {
+        fn align(&mut self, alignment: usize) {
+            let rem = self.pos % alignment;
+            if rem != 0 {
+                self.pos += alignment - rem;
+            }
+        }
+
+        fn u32(&mut self) -> u32 {
+            self.align(4);
+            let value = u32::from_le_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+            ]);
+            self.pos += 4;
+            value
+        }
+
+        fn string(&mut self) -> String {
+            self.align(4);
+            let len = self.u32() as usize;
+            let s = String::from_utf8_lossy(&self.data[self.pos..self.pos + len]).into_owned();
+            self.pos += len + 1;
+            s
+        }
+
+        fn sig(&mut self) -> String {
+            let len = self.data[self.pos] as usize;
+            let s =
+                String::from_utf8_lossy(&self.data[self.pos + 1..self.pos + 1 + len]).into_owned();
+            self.pos += 1 + len + 1;
+            s
+        }
+    }
+
+    struct ScopeTestStRequest {
+        serial: u32,
+        name: String,
+        mode: String,
+        slice: Option<String>,
+        pids: Vec<u32>,
+        props_count: usize,
+        aux_len: u32,
+    }
+
+    fn scope_test_parse_st_frame(frame: &[u8]) -> ScopeTestStRequest {
+        let body_len = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+        let fields_len = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]) as usize;
+        let serial = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+        let body_offset = (16 + fields_len + 7) & !7;
+        let body = &frame[body_offset..body_offset + body_len];
+        let mut r = ScopeTestReader { data: body, pos: 0 };
+        let name = r.string();
+        let mode = r.string();
+        let props_len = r.u32() as usize;
+        r.align(8);
+        let props_end = r.pos + props_len;
+        let mut slice = None;
+        let mut pids = Vec::new();
+        let mut props_count = 0;
+        while r.pos < props_end {
+            r.align(8);
+            let key = r.string();
+            let vsig = r.sig();
+            props_count += 1;
+            if vsig == "s" {
+                let val = r.string();
+                if key == "Slice" {
+                    slice = Some(val);
+                }
+            } else if vsig == "au" {
+                r.align(4);
+                let arr_bytes = r.u32() as usize;
+                let end = r.pos + arr_bytes;
+                while r.pos < end {
+                    pids.push(r.u32());
+                }
+                assert_eq!(key, "PIDs");
+            } else {
+                panic!("unexpected property variant type {vsig} for {key}");
+            }
+        }
+        r.pos = props_end;
+        r.align(4);
+        let aux_len = r.u32();
+        ScopeTestStRequest {
+            serial,
+            name,
+            mode,
+            slice,
+            pids,
+            props_count,
+            aux_len,
+        }
+    }
+
+    fn scope_test_dotstar_has(haystack: &[u8], needle: &[u8]) -> bool {
+        let limit = haystack
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(haystack.len());
+        haystack[..limit]
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    // Независимый порт паттерна libksysguard processcore/cgroup.cpp:
+    // master: (apps|app|flatpak|dbus)-(?:[^-]*-)?([^-]+(?=-.*\.scope)|[^@]+(?=(?:@.*)?\.service|.slice))
+    // Plasma/5.27: (apps|app|flatpak)-(?:[^-]*-)?([^-]+(?=(?:@.*)?\.service))
+    // с точным lookahead второй ветки: (?:@.*)?\.service|.slice (точка перед slice в исходнике не экранирована).
+    fn scope_test_cgroup_app_id(port_kind_master: bool, cgroup_path: &str) -> String {
+        let prefixes_master = ["apps-", "app-", "flatpak-", "dbus-"];
+        let prefixes_527 = ["apps-", "app-", "flatpak-"];
+        let prefixes: &[&str] = if port_kind_master {
+            &prefixes_master
+        } else {
+            &prefixes_527
+        };
+
+        let seg_search = |seg: &[u8]| -> Option<Vec<u8>> {
+            for start in 0..=seg.len() {
+                let tail0 = &seg[start..];
+                for pref in prefixes {
+                    if !tail0.starts_with(pref.as_bytes()) {
+                        continue;
+                    }
+                    let s = &tail0[pref.len()..];
+                    let mut opt_consumed = Vec::new();
+                    for l in (0..=s.len()).rev() {
+                        if !s[..l].contains(&b'-') && l < s.len() && s[l] == b'-' {
+                            opt_consumed.push(l + 1);
+                        }
+                    }
+                    opt_consumed.push(0);
+                    for consumed in opt_consumed {
+                        let r = &s[consumed..];
+                        for end_rel in (1..=r.len()).rev() {
+                            let part = &r[..end_rel];
+                            if part.contains(&b'-') {
+                                continue;
+                            }
+                            let after = &r[end_rel..];
+                            if after.starts_with(b"-")
+                                && scope_test_dotstar_has(&after[1..], b".scope")
+                            {
+                                return Some(part.to_vec());
+                            }
+                        }
+                        for end_rel in (1..=r.len()).rev() {
+                            let part = &r[..end_rel];
+                            if part.contains(&b'@') {
+                                continue;
+                            }
+                            let after = &r[end_rel..];
+                            let mut ok = (after.starts_with(b"@")
+                                && scope_test_dotstar_has(&after[1..], b".service"))
+                                || after.starts_with(b".service");
+                            if port_kind_master
+                                && after.len() >= 6
+                                && after[0] != b'\n'
+                                && after[1..].starts_with(b"slice")
+                            {
+                                ok = true;
+                            }
+                            if ok {
+                                return Some(part.to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        let segments: Vec<&str> = cgroup_path.split('/').collect();
+        if port_kind_master {
+            for seg in segments.iter().rev() {
+                if let Some(found) = seg_search(seg.as_bytes()) {
+                    return scope_test_unescape_name(&String::from_utf8_lossy(&found));
+                }
+            }
+        } else if let Some(last) = segments.last() {
+            if let Some(found) = seg_search(last.as_bytes()) {
+                return scope_test_unescape_name(&String::from_utf8_lossy(&found));
+            }
+        }
+        String::new()
+    }
+
+    // Порт C++ CGroupPrivate::unescapeName (cgroup.cpp:162–183).
+    fn scope_test_unescape_name(name: &str) -> String {
+        let mut rc = name.as_bytes().to_vec();
+        for _ in 0..256 {
+            let Some(idx) = rc.iter().position(|&b| b == b'\\') else {
+                break;
+            };
+            if idx + 4 > rc.len() || rc[idx + 1] != b'x' {
+                return name.to_string();
+            }
+            let hi = (rc[idx + 2] as char).to_digit(16);
+            let lo = (rc[idx + 3] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    let decoded = ((h << 4) | l) as u8;
+                    rc.splice(idx..idx + 4, std::iter::once(decoded));
+                }
+                _ => return name.to_string(),
+            }
+        }
+        String::from_utf8_lossy(&rc).into_owned()
+    }
+
+    fn scope_test_check_scope_format(name: &str, prefix: &str) {
+        assert!(
+            name.starts_with(prefix),
+            "unit {name} не начинается с {prefix}"
+        );
+        assert!(
+            name.ends_with(".scope"),
+            "unit {name} не оканчивается .scope"
+        );
+        let body = &name[prefix.len()..name.len() - ".scope".len()];
+        let Some(dash) = body.rfind('-') else {
+            panic!("unit {name} должен содержать '-' перед hex суффиксом");
+        };
+        let suffix = &body[dash + 1..];
+        assert_eq!(
+            suffix.len(),
+            32,
+            "суффикс scope должен быть 32 hex символа: {suffix}"
+        );
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "суффикс должен быть только строчным hex: {suffix}"
+        );
+        assert!(
+            !body[..dash].contains('-'),
+            "в кодированной части appId не должно оставаться необработанного дефиса: {body}"
+        );
+    }
+
+    #[test]
+    fn scope_unit_names_and_ids_group_ten_cards_separately_for_system_monitor() {
+        assert_eq!(
+            super::escape_unit_name("nexora-studio"),
+            r"nexora\x2dstudio"
+        );
+        assert_eq!(
+            super::escape_unit_name("com.obsproject.Studio"),
+            "com.obsproject.Studio"
+        );
+        assert_eq!(super::escape_unit_name("a b:c_d.e-f"), r"a\x20b:c_d.e\x2df");
+        assert_eq!(super::escape_unit_name("ё"), r"\xd1\x91");
+        let s1 = super::random_unit_suffix();
+        let s2 = super::random_unit_suffix();
+        assert_ne!(s1, s2);
+        for s in [&s1, &s2] {
+            assert_eq!(s.len(), 32);
+            assert!(s
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        }
+
+        let apps = super::Settings::default().apps;
+        let expected: &[(&str, &str, bool, Option<&str>)] = &[
+            ("NexoraStudio", "nexora-studio", false, None),
+            ("NexoraVoice", "nexora-voice", false, None),
+            ("NexoraGrab", "nexora-grab", false, None),
+            ("VLC", "vlc", false, None),
+            (
+                "OBS Studio",
+                "com.obsproject.Studio",
+                true,
+                Some("com.obsproject.Studio"),
+            ),
+            (
+                "EasyEffects",
+                "com.github.wwmm.easyeffects",
+                true,
+                Some("com.github.wwmm.easyeffects"),
+            ),
+            (
+                "WordCraft",
+                "ai.storyteller.wordcraft",
+                true,
+                Some("ai.storyteller.wordcraft"),
+            ),
+            (
+                "PdfCraft",
+                "ai.storyteller.pdfcraft",
+                true,
+                Some("ai.storyteller.pdfcraft"),
+            ),
+            (
+                "GridCraft",
+                "ai.storyteller.gridcraft",
+                true,
+                Some("ai.storyteller.gridcraft"),
+            ),
+            (
+                "DeckCraft",
+                "ai.storyteller.deckcraft",
+                true,
+                Some("ai.storyteller.deckcraft"),
+            ),
+        ];
+        assert_eq!(expected.len(), 10);
+
+        let mut seen_ids = std::collections::HashSet::new();
+        for (card_name, want_app_id, is_flatpak, fp_id) in expected {
+            let app = apps
+                .iter()
+                .find(|a| a.name == *card_name)
+                .unwrap_or_else(|| panic!("нет карточки {card_name}"));
+            let target = super::launch_scope_target_for_app(app, *fp_id);
+            assert_eq!(target.app_id, *want_app_id);
+            assert_eq!(target.is_flatpak, *is_flatpak);
+            assert_eq!(target.description, app.name);
+            assert!(target.app_id != "nexora" && !target.app_id.is_empty());
+            if !*is_flatpak {
+                assert_eq!(
+                    target.app_id,
+                    super::desktop_stem(app),
+                    "appId бинарных карточек берётся из desktop_stem(app)"
+                );
+            }
+
+            let unit_name = super::launch_scope_unit_name(&target.app_id, target.is_flatpak, &s1);
+            let prefix = if *is_flatpak { "app-flatpak-" } else { "app-" };
+            scope_test_check_scope_format(&unit_name, prefix);
+
+            let cgroup =
+                format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{unit_name}");
+            assert!(cgroup.ends_with(".scope"));
+            assert!(cgroup.contains("/app-"));
+
+            let id_master = scope_test_cgroup_app_id(true, &cgroup);
+            let id_527 = scope_test_cgroup_app_id(false, &cgroup);
+            assert_eq!(
+                id_master, *want_app_id,
+                "master libksysguard appId для {card_name} ({unit_name})"
+            );
+            assert_eq!(
+                id_527, *want_app_id,
+                "Plasma 5.27 libksysguard appId для {card_name} ({unit_name})"
+            );
+            assert!(
+                seen_ids.insert(id_master.clone()),
+                "appId {id_master} должен быть отдельным"
+            );
+        }
+        assert_eq!(
+            seen_ids.len(),
+            10,
+            "должны получиться 10 различных приложений"
+        );
+
+        let studio = apps
+            .iter()
+            .find(|a| a.name == "NexoraStudio")
+            .expect("карточка NexoraStudio есть в каталоге");
+        let file_target = super::launch_scope_target_for_app(studio, None);
+        assert_eq!(file_target.app_id, "nexora-studio");
+        assert!(!file_target.is_flatpak);
+        let file_unit = super::launch_scope_unit_name(&file_target.app_id, false, &s1);
+        let file_cgroup =
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{file_unit}");
+        assert_eq!(
+            scope_test_cgroup_app_id(true, &file_cgroup),
+            "nexora-studio"
+        );
+        assert_eq!(
+            scope_test_cgroup_app_id(false, &file_cgroup),
+            "nexora-studio"
+        );
+
+        assert!(!super::escape_unit_name("nexora-studio").contains('-'));
+        assert_eq!(
+            scope_test_cgroup_app_id(true, "/app.slice/app-nexora-studio-abcd.scope"),
+            "studio",
+            "неэкранированный дефис в appId ломал бы группу 2 regex — именно поэтому нужен \\x2d"
+        );
+    }
+
+    fn scope_test_hello_req_hex() -> std::string::String {
+        concat!(
+            "6c01000100000000010000006d00000001016f00150000002f6f72672f667265656465736b746f702f444275",
+            "7300000002017300140000006f72672e667265656465736b746f702e44427573000000000301730005000000",
+            "48656c6c6f00000006017300140000006f72672e667265656465736b746f702e4442757300000000",
+        )
+        .to_string()
+    }
+
+    fn scope_test_st_req_hex() -> std::string::String {
+        concat!(
+            "6c010001b800000002000000b600000001016f00190000002f6f72672f667265656465736b746f702f737973",
+            "74656d64310000000000000002017300200000006f72672e667265656465736b746f702e73797374656d6431",
+            "2e4d616e616765720000000000000000030173001200000053746172745472616e7369656e74556e69740000",
+            "0000000006017300180000006f72672e667265656465736b746f702e73797374656d64310000000000000000",
+            "0801670010737361287376296128736128737629290000003b0000006170702d6e65786f72615c7832647374",
+            "7564696f2d30313233343536373839616263646566303132333435363738396162636465662e73636f706500",
+            "040000006661696c000000006000000005000000536c69636500017300000000090000006170702e736c6963",
+            "650000000b0000004465736372697074696f6e00017300000c0000004e65786f726153747564696f00000000",
+            "0400000050494473000261750000000004000000393000000000000000000000",
+        )
+        .to_string()
+    }
+
+    fn scope_test_hello_reply_hex() -> std::string::String {
+        concat!(
+            "6c02000119000000640000002f000000050175000100000007017300140000006f72672e667265656465736b",
+            "746f702e44427573000000000801670001730000140000006f72672e667265656465736b746f702e44427573",
+            "00",
+        )
+        .to_string()
+    }
+
+    fn scope_test_st_reply_hex() -> std::string::String {
+        concat!(
+            "6c020001250000006500000037000000050175000200000007017300180000006f72672e667265656465736b",
+            "746f702e73797374656d6431000000000000000008016700016f0000200000002f6f72672f66726565646573",
+            "6b746f702f73797374656d64312f6a6f622f343200",
+        )
+        .to_string()
+    }
+
+    fn scope_test_st_err_hex() -> std::string::String {
+        concat!(
+            "6c03000119000000660000006700000004017300230000006f72672e667265656465736b746f702e73797374",
+            "656d64312e556e69744578697374730000000000050175000200000007017300180000006f72672e66726565",
+            "6465736b746f702e73797374656d64310000000000000000080167000173000014000000556e697420616c72",
+            "65616479206578697374732e00",
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn scope_dbus_wire_bytes_match_jeepney_vectors_and_parse_standard_replies() {
+        let hello_req = scope_test_hex(&scope_test_hello_req_hex());
+        assert_eq!(hello_req.len(), 128);
+        assert_eq!(super::hello_method_call_bytes(1), hello_req);
+
+        let st_req = scope_test_hex(&scope_test_st_req_hex());
+        assert_eq!(st_req.len(), 384);
+        assert_eq!(
+            super::start_transient_unit_call_bytes(
+                2,
+                r"app-nexora\x2dstudio-0123456789abcdef0123456789abcdef.scope",
+                "NexoraStudio",
+                &[12345],
+            ),
+            st_req,
+            "кадр StartTransientUnit сериализуется байт в байт с эталоном jeepney"
+        );
+
+        let parsed_ref = scope_test_parse_st_frame(&st_req);
+        assert_eq!(parsed_ref.serial, 2);
+        assert_eq!(
+            parsed_ref.name,
+            r"app-nexora\x2dstudio-0123456789abcdef0123456789abcdef.scope"
+        );
+        assert_eq!(parsed_ref.mode, "fail");
+        assert_eq!(parsed_ref.slice.as_deref(), Some("app.slice"));
+        assert_eq!(parsed_ref.pids, vec![12345]);
+        assert_eq!(parsed_ref.props_count, 3);
+        assert_eq!(parsed_ref.aux_len, 0);
+
+        let hello_reply = scope_test_hex(&scope_test_hello_reply_hex());
+        assert_eq!(hello_reply.len(), 89);
+        let mut hr_cur = &hello_reply[..];
+        let hr_frame = super::read_dbus_frame(&mut hr_cur).unwrap();
+        assert_eq!(hr_frame, hello_reply);
+        assert_eq!(hr_cur.len(), 0);
+        let hr_meta = super::parse_dbus_frame_meta(&hr_frame).unwrap();
+        assert_eq!(hr_meta.msg_type, 2);
+        assert_eq!(hr_meta.reply_serial, Some(1));
+        assert_eq!(hr_meta.error_name, None);
+
+        let st_reply = scope_test_hex(&scope_test_st_reply_hex());
+        assert_eq!(st_reply.len(), 109);
+        let st_reply_meta = super::parse_dbus_frame_meta(&st_reply).unwrap();
+        assert_eq!(st_reply_meta.msg_type, 2);
+        assert_eq!(st_reply_meta.reply_serial, Some(2));
+        assert_eq!(st_reply_meta.error_name, None);
+
+        let st_err = scope_test_hex(&scope_test_st_err_hex());
+        assert_eq!(st_err.len(), 145);
+        let st_err_meta = super::parse_dbus_frame_meta(&st_err).unwrap();
+        assert_eq!(st_err_meta.msg_type, 3);
+        assert_eq!(st_err_meta.reply_serial, Some(2));
+        assert_eq!(
+            st_err_meta.error_name.as_deref(),
+            Some("org.freedesktop.systemd1.UnitExists")
+        );
+        assert_eq!(
+            st_err_meta.error_message.as_deref(),
+            Some("Unit already exists.")
+        );
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&hello_reply);
+        stream.extend_from_slice(&st_reply);
+        let mut stream_cur = &stream[..];
+        assert_eq!(
+            super::read_dbus_frame(&mut stream_cur).unwrap(),
+            hello_reply
+        );
+        assert_eq!(super::read_dbus_frame(&mut stream_cur).unwrap(), st_reply);
+        assert_eq!(stream_cur.len(), 0);
+
+        assert_eq!(super::external_uid_hex(1000), "31303030");
+        assert_eq!(
+            super::percent_decode_address_value("/tmp/bus%2dsock"),
+            "/tmp/bus-sock"
+        );
+    }
+
+    #[cfg(unix)]
+    fn scope_test_make_dir(label: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let idx = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("nsb-{label}-{}-{nanos}-{idx}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            dir.join("bus.sock").as_os_str().len() < 100,
+            "путь к unix-сокету должен укладываться в sun_path (108 байт)"
+        );
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_test_exec_helper() {
+        let Ok(marker) = std::env::var("NEXORA_SCOPE_TEST_MARKER") else {
+            return;
+        };
+        let args: Vec<std::string::String> = std::env::args().collect();
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&marker)
+            .expect("открыть marker-файл из дочернего процесса");
+        writeln!(file, "{}\t{}", std::process::id(), args.join("\t"))
+            .expect("записать строку в marker-файл");
+    }
+
+    #[cfg(unix)]
+    fn scope_test_child_command(marker: &std::path::Path) -> std::process::Command {
+        let exe = std::env::current_exe().expect("current_exe для дочернего процесса");
+        let mut command = std::process::Command::new(&exe);
+        command
+            .args(["--exact", "tests::scope_test_exec_helper"])
+            // env ставится ТОЛЬКО этому экземпляру Command (глобальный env процесса не меняется).
+            .env("NEXORA_SCOPE_TEST_MARKER", marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command
+    }
+
+    #[cfg(unix)]
+    fn scope_test_verify_single_exec(
+        mut child: std::process::Child,
+        expected_pid: u32,
+        marker: &std::path::Path,
+    ) {
+        assert_eq!(
+            child.id(),
+            expected_pid,
+            "Child, возвращённый core, — тот же процесс, чей PID передан в scope"
+        );
+        let status = child
+            .wait()
+            .expect("дождаться завершения тестового ребёнка");
+        assert!(
+            status.success(),
+            "ребёнок завершился штатно (код 0): {status:?}"
+        );
+        let content = std::fs::read_to_string(marker)
+            .expect("marker-файл должен существовать после снятия барьера");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "приложение обязано доходить до exec РОВНО один раз, content = {content:?}"
+        );
+        let fields: Vec<&str> = lines[0].split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            4,
+            "неожиданный формат argv в marker: {fields:?}"
+        );
+        assert_eq!(fields[0].parse::<u32>().unwrap(), expected_pid);
+        assert_eq!(
+            fields[1],
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            "argv[0] остаётся путём самого бинарника, без sh и без подмены бинаря"
+        );
+        assert_eq!(fields[2], "--exact");
+        assert_eq!(fields[3], "tests::scope_test_exec_helper");
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum ScopeMockKind {
+        Ok,
+        Error,
+        Silent,
+    }
+
+    #[cfg(unix)]
+    fn scope_test_read_sasl_line(stream: &mut std::os::unix::net::UnixStream) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        let mut one = [0u8; 1];
+        while out.len() < 1024 {
+            stream.read_exact(&mut one).unwrap();
+            out.push(one[0]);
+            if out.ends_with(b"\r\n") {
+                out.truncate(out.len() - 2);
+                return out;
+            }
+        }
+        panic!("слишком длинная строка SASL в mock");
+    }
+
+    #[cfg(unix)]
+    fn scope_test_mock_server(
+        listener: std::os::unix::net::UnixListener,
+        marker: std::path::PathBuf,
+        kind: ScopeMockKind,
+        st_tx: std::sync::mpsc::Sender<ScopeTestStRequest>,
+        proceed_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        use std::io::Write as _;
+
+        let (mut stream, _) = listener.accept().expect("mock accept одного клиента");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+
+        let auth = scope_test_read_sasl_line(&mut stream);
+        assert!(
+            auth.starts_with(b"\0AUTH EXTERNAL ") && auth.len() > b"\0AUTH EXTERNAL ".len(),
+            "первая строка SASL должна начинаться с NUL + AUTH EXTERNAL, получено {auth:?}"
+        );
+        stream.write_all(b"OK nexora-mock-socket\r\n").unwrap();
+        let begin = scope_test_read_sasl_line(&mut stream);
+        assert_eq!(begin, b"BEGIN", "после OK клиент должен прислать BEGIN");
+
+        let hello_frame = super::read_dbus_frame(&mut stream).expect("читать кадр Hello");
+        assert_eq!(
+            hello_frame,
+            super::hello_method_call_bytes(1),
+            "кадр Hello совпадает с эталонной сериализацией jeepney"
+        );
+        stream
+            .write_all(&scope_test_hex(&scope_test_hello_reply_hex()))
+            .unwrap();
+
+        let st_frame = super::read_dbus_frame(&mut stream).expect("читать кадр StartTransientUnit");
+        let st_req = scope_test_parse_st_frame(&st_frame);
+        assert_eq!(st_req.serial, 2);
+        assert_eq!(
+            st_req.mode, "fail",
+            "mode для StartTransientUnit — fail, как у KIO ScopedProcessRunner"
+        );
+        assert_eq!(st_req.slice.as_deref(), Some("app.slice"));
+        assert_eq!(
+            st_req.props_count, 3,
+            "в StartTransientUnit ровно свойства Slice, Description, PIDs"
+        );
+        assert_eq!(st_req.aux_len, 0, "aux массив пустой");
+        assert_eq!(st_req.pids.len(), 1);
+        assert!(st_req.pids[0] > 0);
+        assert!(
+            !marker.exists(),
+            "ребёнок не должен доходить до exec, пока мок держит ответ StartTransientUnit"
+        );
+
+        st_tx.send(st_req).expect("передать st_req тесту");
+
+        match kind {
+            ScopeMockKind::Ok => {
+                let _ = proceed_rx.recv_timeout(std::time::Duration::from_secs(5));
+                assert!(!marker.exists(), "до proceed барьер всё ещё держит ребёнка");
+                stream
+                    .write_all(&scope_test_hex(&scope_test_st_reply_hex()))
+                    .unwrap();
+            }
+            ScopeMockKind::Error => {
+                let _ = proceed_rx.recv_timeout(std::time::Duration::from_secs(5));
+                assert!(!marker.exists(), "до proceed барьер всё ещё держит ребёнка");
+                stream
+                    .write_all(&scope_test_hex(&scope_test_st_err_hex()))
+                    .unwrap();
+            }
+            ScopeMockKind::Silent => {
+                // Мок НЕ шлёт ответ и НЕ закрывает сокет 1500 мс, что заведомо дольше таймаутов
+                // клиента. Сниматься барьер обязан по собственному таймауту клиента; `proceed_tx`
+                // тест присылает только после того, как ребёнок уже прошёл exec (`wait()` прошёл).
+                let got = proceed_rx.recv_timeout(std::time::Duration::from_millis(3000));
+                assert!(
+                    got.is_ok(),
+                    "тест обязан прислать proceed в мок после подтверждения exec по таймауту (до 3 с)"
+                );
+            }
+        }
+        let _ = stream.flush();
+        drop(stream);
+    }
+
+    #[cfg(unix)]
+    fn scope_test_check_st_name_for_target(
+        st: &ScopeTestStRequest,
+        target: &super::LaunchScopeTarget,
+    ) {
+        let escaped = super::escape_unit_name(&target.app_id);
+        let prefix = if target.is_flatpak {
+            format!("app-flatpak-{escaped}-")
+        } else {
+            format!("app-{escaped}-")
+        };
+        assert!(
+            st.name.starts_with(&prefix) && st.name.ends_with(".scope"),
+            "имя юнита {} не соответствует ожидаемому {prefix}*.scope",
+            st.name
+        );
+        let suffix = &st.name[prefix.len()..st.name.len() - ".scope".len()];
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(
+            scope_test_cgroup_app_id(true, &format!("/app.slice/{}", st.name)),
+            target.app_id
+        );
+        assert_eq!(
+            scope_test_cgroup_app_id(false, &format!("/app.slice/{}", st.name)),
+            target.app_id
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_spawn_registers_pid_before_exec_and_ignores_scope_failure() {
+        // (карточка, Flatpak ID или None, тип ответа мока)
+        let cases: &[(&str, Option<&str>, ScopeMockKind)] = &[
+            ("NexoraStudio", None, ScopeMockKind::Ok),
+            ("NexoraStudio", None, ScopeMockKind::Error),
+            (
+                "OBS Studio",
+                Some("com.obsproject.Studio"),
+                ScopeMockKind::Ok,
+            ),
+            ("VLC", None, ScopeMockKind::Error),
+        ];
+
+        for (card_name, fp_id, kind) in cases {
+            let apps = super::Settings::default().apps;
+            let app = apps
+                .iter()
+                .find(|a| a.name == *card_name)
+                .unwrap_or_else(|| panic!("нет карточки {card_name}"));
+            // Проверяем связку с настоящим pure-хелпером external_flatpak_id (без вызова `flatpak list`).
+            let pure_fp = super::external_flatpak_id(app);
+            assert_eq!(pure_fp, *fp_id, "external_flatpak_id для {card_name}");
+            let target = super::launch_scope_target_for_app(app, pure_fp);
+            assert_eq!(target.is_flatpak, fp_id.is_some());
+
+            let dir = scope_test_make_dir("m");
+            let sock_path = dir.join("bus.sock");
+            let marker = dir.join("marker.log");
+            let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+            let (st_tx, st_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            let mock_marker = marker.clone();
+            let kind_copy = *kind;
+            let mock_handle = std::thread::spawn(move || {
+                scope_test_mock_server(listener, mock_marker, kind_copy, st_tx, proceed_rx);
+            });
+
+            let mut sockets = Vec::new();
+            if matches!(kind, ScopeMockKind::Ok) {
+                // Кандидат, на котором просто нет сокета, пропускается на этапе connect;
+                // затем используется живой мок-сокет.
+                sockets.push(dir.join("missing.sock"));
+            }
+            sockets.push(sock_path.clone());
+            let bus = super::ScopeBusOptions {
+                session_sockets: sockets,
+                uid: super::current_effective_uid(),
+                timeout: std::time::Duration::from_millis(1500),
+                total_timeout: std::time::Duration::from_millis(2500),
+            };
+
+            let command = scope_test_child_command(&marker);
+            let target_for_caller = target.clone();
+            let (res_tx, res_rx) = std::sync::mpsc::channel();
+            let caller = std::thread::spawn(move || {
+                let result = super::spawn_command_in_scope_child(command, &target_for_caller, &bus);
+                let _ = res_tx.send(result);
+            });
+
+            // Основной поток теста получает наблюдение от мока в момент, когда мок ещё держит
+            // ответ StartTransientUnit и НЕ читает proceed, значит барьер гарантированно закрыт.
+            let st_req = st_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("клиент должен послать StartTransientUnit");
+            scope_test_check_st_name_for_target(&st_req, &target);
+            assert!(
+                !marker.exists(),
+                "до ответа/ошибки systemd ребёнок удерживается на барьере и не exec'ится"
+            );
+            assert!(
+                res_rx.try_recv().is_err(),
+                "core ещё не вернул Child, пока барьер закрыт"
+            );
+            proceed_tx.send(()).unwrap();
+
+            let child = res_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("core должен вернуть результат после снятия барьера")
+                .expect("ребёнок стартует даже если systemd вернул ошибку StartTransientUnit");
+            scope_test_verify_single_exec(child, st_req.pids[0], &marker);
+
+            caller.join().expect("поток вызывающего без паники");
+            mock_handle.join().expect("mock сервер без паники");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_spawn_releases_barrier_by_timeout_while_mock_socket_silent_and_open() {
+        let apps = super::Settings::default().apps;
+        let app = apps
+            .iter()
+            .find(|a| a.name == "NexoraVoice")
+            .expect("карточка NexoraVoice есть в каталоге");
+        let target = super::launch_scope_target_for_app(app, None);
+        assert_eq!(target.app_id, "nexora-voice");
+
+        let dir = scope_test_make_dir("t");
+        let sock_path = dir.join("bus.sock");
+        let marker = dir.join("marker.log");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+
+        let (st_tx, st_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        let mock_marker = marker.clone();
+        let mock_handle = std::thread::spawn(move || {
+            scope_test_mock_server(
+                listener,
+                mock_marker,
+                ScopeMockKind::Silent,
+                st_tx,
+                proceed_rx,
+            );
+        });
+
+        let bus = super::ScopeBusOptions {
+            session_sockets: vec![sock_path.clone()],
+            uid: super::current_effective_uid(),
+            timeout: std::time::Duration::from_millis(160),
+            total_timeout: std::time::Duration::from_millis(260),
+        };
+
+        let command = scope_test_child_command(&marker);
+        let target_for_caller = target.clone();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let result = super::spawn_command_in_scope_child(command, &target_for_caller, &bus);
+            let _ = res_tx.send(result);
+        });
+
+        let st_req = st_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("клиент прислал ST в молчащий мок");
+        scope_test_check_st_name_for_target(&st_req, &target);
+        assert!(!marker.exists(), "до истечения таймаута ребёнок на барьере");
+
+        // Получаем Child и дожидаемся его exec ПОКА молчащий мок всё ещё держит сокет открытым
+        // (мок ждёт нашего proceed до 3000 мс, а таймауты клиента 160/260 мс).
+        let child = res_rx
+            .recv_timeout(std::time::Duration::from_millis(1500))
+            .expect("core вернул ребёнка по таймауту, не дожидаясь закрытия мока")
+            .expect("ребёнок успешно прошёл exec после таймаута D-Bus");
+        scope_test_verify_single_exec(child, st_req.pids[0], &marker);
+
+        proceed_tx.send(()).unwrap();
+        caller.join().expect("поток вызывающего без паники");
+        mock_handle.join().expect("молчащий мок сервер без паники");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_spawn_starts_normally_once_when_session_bus_socket_absent() {
+        let apps = super::Settings::default().apps;
+        let app = apps
+            .iter()
+            .find(|a| a.name == "NexoraGrab")
+            .expect("карточка NexoraGrab есть в каталоге");
+        let target = super::launch_scope_target_for_app(app, None);
+        assert_eq!(target.app_id, "nexora-grab");
+        assert!(!target.is_flatpak);
+
+        let dir = scope_test_make_dir("a");
+        let missing_sock = dir.join("absent_bus.sock");
+        let marker = dir.join("marker.log");
+        assert!(!missing_sock.exists());
+
+        let bus = super::ScopeBusOptions {
+            session_sockets: vec![missing_sock.clone()],
+            uid: super::current_effective_uid(),
+            timeout: std::time::Duration::from_millis(150),
+            total_timeout: std::time::Duration::from_millis(300),
+        };
+
+        let command = scope_test_child_command(&marker);
+        // Прямой синхронный вызов на потоке теста: при несуществующей шине connect падает мгновенно,
+        // барьер открывается сразу и core возвращает ровно один Child.
+        let child = super::spawn_command_in_scope_child(command, &target, &bus)
+            .expect("запуск не ломается при недоступном сокете шины");
+        let pid = child.id();
+        assert!(pid > 0);
+        scope_test_verify_single_exec(child, pid, &marker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_spawn_handles_nonexistent_exec_binary_cleanly_without_retry() {
+        let dir = scope_test_make_dir("e");
+        let missing_bin = dir.join("nonexistent-binary");
+        let mut command = std::process::Command::new(&missing_bin);
+        command.args(["--flag"]); // argv должен быть передан тому же Command
+        let target = super::LaunchScopeTarget {
+            app_id: "nexora-studio".to_string(),
+            is_flatpak: false,
+            description: "NexoraStudio".to_string(),
+        };
+        let bus = super::ScopeBusOptions {
+            session_sockets: Vec::new(),
+            uid: super::current_effective_uid(),
+            timeout: std::time::Duration::from_millis(100),
+            total_timeout: std::time::Duration::from_millis(200),
+        };
+        let result = super::spawn_command_in_scope_child(command, &target, &bus);
+        assert!(
+            result.is_err(),
+            "ошибка exec несуществующего бинаря честно возвращается как Err, без зависания и повторов"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
