@@ -1,6 +1,6 @@
 mod craft_projects;
-#[rustfmt::skip]
 mod launcher_ui;
+mod ui;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::egui;
@@ -8044,24 +8044,20 @@ fn command_exists(name: &str) -> bool {
         .status()
         .is_ok_and(|status| status.success())
 }
-fn brand_mark(ui: &mut egui::Ui) {
-    // Vector version of the standalone Hub icon (assets/brand/nexora-hub.png/svg): four colored launcher tiles.
+fn brand_mark(ui: &mut egui::Ui, palette: launcher_ui::Palette) {
+    // Vector version of the standalone Nexora Hub icon: four colored launcher tiles.
     let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 7.0, egui::Color32::from_rgb(25, 36, 62));
+    painter.rect_filled(rect, 6.0, palette.brand_tile_bg);
     let cell = 11.0_f32;
     let gap = 3.0_f32;
     let x0 = rect.left() + (rect.width() - (2.0_f32 * cell + gap)) / 2.0_f32;
     let y0 = rect.top() + (rect.height() - (2.0_f32 * cell + gap)) / 2.0_f32;
     for (dx, dy, col) in [
-        (0.0_f32, 0.0_f32, egui::Color32::from_rgb(56, 189, 248)),
-        (cell + gap, 0.0_f32, egui::Color32::from_rgb(52, 211, 153)),
-        (0.0_f32, cell + gap, egui::Color32::from_rgb(167, 139, 250)),
-        (
-            cell + gap,
-            cell + gap,
-            egui::Color32::from_rgb(251, 191, 36),
-        ),
+        (0.0_f32, 0.0_f32, palette.brand_cyan),
+        (cell + gap, 0.0_f32, palette.brand_green),
+        (0.0_f32, cell + gap, palette.brand_violet),
+        (cell + gap, cell + gap, palette.brand_amber),
     ] {
         painter.rect_filled(
             egui::Rect::from_min_size(egui::pos2(x0 + dx, y0 + dy), egui::vec2(cell, cell)),
@@ -8453,8 +8449,8 @@ impl Nexora {
         let card = egui::Frame::new()
             .fill(palette.raised)
             .stroke(egui::Stroke::new(1.0_f32, palette.line))
-            .corner_radius(10.0)
-            .inner_margin(14.0)
+            .corner_radius(5.0)
+            .inner_margin(12.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -8518,8 +8514,8 @@ impl Nexora {
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     let status = model.status_text.as_str();
-                    let status_color = if verified_installed { egui::Color32::from_rgb(104, 207, 144) }
-                        else if state.origin == InstallOrigin::External || availability == CatalogAvailability::InDevelopment || availability == CatalogAvailability::SourceUnverified { egui::Color32::from_rgb(241, 181, 94) }
+                    let status_color = if verified_installed { palette.success }
+                        else if state.origin == InstallOrigin::External || availability == CatalogAvailability::InDevelopment || availability == CatalogAvailability::SourceUnverified { palette.warning }
                         else { palette.muted };
                     egui::Frame::new().fill(palette.sunken).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
                         ui.label(egui::RichText::new(status).size(11.0).strong().color(status_color));
@@ -8646,47 +8642,43 @@ impl Nexora {
         if card.response.hovered() {
             ui.painter().rect_stroke(
                 card.response.rect,
-                10.0,
+                5.0,
                 egui::Stroke::new(1.0_f32, palette.accent),
                 egui::StrokeKind::Inside,
             );
         }
-        ui.add_space(10.0);
     }
     fn app_grid(&mut self, ui: &mut egui::Ui, apps: Vec<AppEntry>) {
+        let palette = launcher_ui::Palette::dark();
         if apps.is_empty() {
             ui.label(
                 egui::RichText::new("Здесь пока пусто.")
                     .size(13.0)
-                    .color(egui::Color32::from_rgb(135, 135, 137)),
+                    .color(palette.faint),
             );
             return;
         }
-        // Keep a readable maximum card width. Two columns are used on desktop;
-        // smaller windows switch to one column instead of squeezing card content.
-        ui.set_max_width(960.0);
-        let columns = if ui.available_width() >= 760.0 { 2 } else { 1 };
-        ui.columns(columns, |uis| {
-            for (index, app) in apps.into_iter().enumerate() {
-                self.app_card(&mut uis[index % columns], app);
-            }
+        let columns = ui::theme::grid_columns(ui.available_width());
+        ui::theme::left_grid(ui, &apps, columns, 16.0, 16.0, |cell_ui, app| {
+            self.app_card(cell_ui, app.clone());
         });
     }
     fn section_title(ui: &mut egui::Ui, title: &str, count: usize) {
+        let palette = launcher_ui::Palette::dark();
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(title)
                     .strong()
                     .size(16.0)
-                    .color(egui::Color32::from_rgb(242, 241, 238)),
+                    .color(palette.ink),
             );
             ui.label(
                 egui::RichText::new(format!("{count}"))
                     .size(12.0)
-                    .color(egui::Color32::from_rgb(135, 135, 137)),
+                    .color(palette.faint),
             );
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
     }
     fn add_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.add_dialog_open;
@@ -8869,11 +8861,9 @@ impl Nexora {
             };
             ui.label(egui::RichText::new(message).color(egui::Color32::GRAY));
         }
-        let columns = if ui.available_width() >= 620.0 { 2 } else { 1 };
-        ui.columns(columns, |uis| {
-            for (index, item) in items.into_iter().enumerate() {
-                self.workspace_card(&mut uis[index % columns], item);
-            }
+        let columns = if ui.available_width() >= 680.0 { 2 } else { 1 };
+        ui::theme::left_grid(ui, &items, columns, 16.0, 16.0, |cell_ui, item| {
+            self.workspace_card(cell_ui, item.clone());
         });
     }
     fn system_page(&mut self, ui: &mut egui::Ui) {
@@ -8949,34 +8939,42 @@ impl Nexora {
             .cloned()
             .collect();
         Self::section_title(ui, "СИСТЕМНЫЕ ЗАВИСИМОСТИ", tools.len());
-        let columns = 2;
-        ui.columns(columns, |uis| {
-            for (index, tool) in tools.into_iter().enumerate() {
-                egui::Frame::group(uis[index % columns].style())
-                    .fill(egui::Color32::from_rgb(21, 25, 34))
-                    .inner_margin(10.0)
-                    .show(&mut uis[index % columns], |ui| {
+        let columns = if ui.available_width() >= 880.0 { 2 } else { 1 };
+        ui::theme::left_grid(ui, &tools, columns, 16.0, 16.0, |cell_ui, tool| {
+            let palette = launcher_ui::Palette::dark();
+            egui::Frame::group(cell_ui.style())
+                .fill(palette.raised)
+                .stroke(egui::Stroke::new(1.0_f32, palette.line))
+                .corner_radius(5.0)
+                .inner_margin(12.0)
+                .show(cell_ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
-                            let (icon, color, state) = if tool.available {
+                            let (icon, color, status_text) = if tool.available {
                                 (
                                     egui_phosphor::regular::CHECK_CIRCLE,
-                                    egui::Color32::from_rgb(88, 207, 142),
+                                    palette.success,
                                     "Установлено",
                                 )
                             } else {
                                 (
                                     egui_phosphor::regular::WARNING_CIRCLE,
-                                    egui::Color32::from_rgb(242, 166, 76),
+                                    palette.warning,
                                     "Не установлено",
                                 )
                             };
                             ui.label(egui::RichText::new(icon).size(20.0).color(color));
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&tool.name).strong());
                                 ui.label(
-                                    egui::RichText::new(format!("{} · {state}", tool.package))
-                                        .small()
-                                        .color(color),
+                                    egui::RichText::new(&tool.name).strong().color(palette.ink),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} · {}",
+                                        tool.package, status_text
+                                    ))
+                                    .small()
+                                    .color(palette.muted),
                                 );
                             });
                             let pending = self.pending_packages.contains(&tool.package);
@@ -8984,9 +8982,8 @@ impl Nexora {
                             let package_supported = manager.is_some()
                                 && (tool.package == "flatpak"
                                     || manager == Some(PackageManager::Pacman));
-                            if !tool.available
-                                && package_supported
-                                && ui
+                            if !tool.available && package_supported {
+                                if ui
                                     .add_enabled(
                                         !pending,
                                         egui::Button::new(if pending {
@@ -8996,12 +8993,13 @@ impl Nexora {
                                         }),
                                     )
                                     .clicked()
-                            {
-                                self.request_package_confirmation(&tool.package, &tool.name);
+                                {
+                                    self.request_package_confirmation(&tool.package, &tool.name);
+                                }
                             }
                         });
                     });
-            }
+                });
         });
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Flatpak можно установить через доступный пакетный менеджер. Список остальных инструментов содержит пакетные имена Arch/CachyOS; для них Nexora не подставляет неподтверждённые имена в другой дистрибутив.").small().color(egui::Color32::GRAY));
@@ -9534,7 +9532,7 @@ impl Drop for Nexora {
 }
 impl eframe::App for Nexora {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let palette = launcher_ui::apply(ctx);
+        let palette = ui::theme::apply(ctx);
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Scanned(mut states) => {
@@ -9817,7 +9815,7 @@ impl eframe::App for Nexora {
                     });
                 });
             });
-        egui::TopBottomPanel::bottom("status_bar").frame(egui::Frame::new().fill(egui::Color32::from_rgb(14, 16, 21)).inner_margin(egui::Margin::symmetric(16, 7))).show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status_bar").frame(egui::Frame::new().fill(palette.sunken).inner_margin(egui::Margin::symmetric(16, 7))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("СТАТУС ИСТОЧНИКА УКАЗАН В КАЖДОЙ КАРТОЧКЕ · ПРОЕКТЫ И МЕДИА ХРАНЯТСЯ ОТДЕЛЬНО").size(10.0).color(egui::Color32::from_rgb(135, 135, 137)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(egui::RichText::new(format!("{} приложений", self.settings.apps.len())).small().color(egui::Color32::GRAY)); });
@@ -9827,7 +9825,7 @@ impl eframe::App for Nexora {
             .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::symmetric(14, 20)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    brand_mark(ui);
+                    brand_mark(ui, palette);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("NEXORA").size(17.0).strong().color(palette.ink));
@@ -9864,7 +9862,7 @@ impl eframe::App for Nexora {
                     ui.label(egui::RichText::new("Свободные инструменты для творчества.").size(11.0).color(palette.muted));
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::from_rgb(13, 15, 20)).inner_margin(egui::Margin::symmetric(24, 14))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::symmetric(24, 14))).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if !self.notice.is_empty() { ui.add(egui::Label::new(egui::RichText::new(&self.notice).small().color(egui::Color32::from_rgb(114, 187, 224))).wrap()); ui.add_space(5.0); }
                 let mut installed = Vec::new();
@@ -12002,6 +12000,46 @@ mod tests {
         );
         let settings = Settings::default();
         assert!(settings.auto_check_updates && settings.last_update_check.is_none());
+    }
+
+    #[test]
+    fn ui_theme_dark_and_grid_columns_are_consistent() {
+        let palette = crate::ui::theme::Palette::dark();
+        assert!(
+            palette.background.r() <= 24
+                && palette.background.g() <= 24
+                && palette.background.b() <= 24,
+            "тёмная тема использует почти чёрный фон"
+        );
+        assert!(
+            (4..=6).contains(&crate::ui::theme::RADIUS),
+            "радиус скругления в диапазоне 4–6 px"
+        );
+        assert!(
+            (36.0..=40.0).contains(&crate::ui::theme::BUTTON_HEIGHT),
+            "высота кнопок 36–40 px"
+        );
+        for (width, expected) in [
+            (320.0, 1),
+            (559.0, 1),
+            (560.0, 2),
+            (879.0, 2),
+            (880.0, 3),
+            (952.0, 3),
+            (1240.0, 4),
+            (1872.0, 4),
+        ] {
+            assert_eq!(
+                crate::ui::theme::grid_columns(width),
+                expected,
+                "ширина сетки {width}"
+            );
+        }
+        assert_eq!(
+            palette.title_color("WordCraft"),
+            palette.title_color("WordCraft"),
+            "цвет названия стабилен"
+        );
     }
 
     fn write_test_executable(path: &Path, body: &[u8]) {
