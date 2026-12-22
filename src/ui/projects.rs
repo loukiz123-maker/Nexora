@@ -71,6 +71,7 @@ impl crate::Nexora {
             .corner_radius(10.0)
             .inner_margin(13.0)
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let glyph = if item.kind == "Аудиозапись" {
                         egui_phosphor::regular::WAVEFORM

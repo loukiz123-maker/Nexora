@@ -83,6 +83,7 @@ impl crate::Nexora {
                 .corner_radius(5.0)
                 .inner_margin(12.0)
                 .show(cell_ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                         ui.horizontal(|ui| {
                             let (icon, color, status_text) = if tool.available {

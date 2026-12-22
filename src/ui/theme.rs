@@ -22,6 +22,8 @@ pub(crate) const BUTTON_HEIGHT: f32 = 36.0;
 pub(crate) const CARD_ICON_SIZE: f32 = 72.0;
 /// Целевая высота карточки программы (около 170 px).
 pub(crate) const CARD_HEIGHT: f32 = 168.0;
+/// Место справа от сетки карточек под вертикальный скроллбар.
+pub(crate) const SCROLLBAR_GUTTER: f32 = 12.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ButtonStyle {
@@ -54,8 +56,8 @@ pub(crate) fn grid_columns(available_width: f32) -> usize {
     }
 }
 
-/// Раскладывает `items` по сетке из `columns` колонок с явным `Layout::top_down(Align::LEFT)` в ячейках.
-/// Никогда не использует `top_down_justified`, поэтому текст не растягивается по ширине.
+/// Раскладывает `items` по сетке из `columns` колонок рядами `ui.horizontal_top` и `Layout::top_down(Align::LEFT)`.
+/// Все ячейки одного ряда имеют общий верхний край и ширину `cell_width`; справа остаётся `SCROLLBAR_GUTTER`.
 pub(crate) fn left_grid<T>(
     ui: &mut Ui,
     items: &[T],
@@ -69,12 +71,14 @@ pub(crate) fn left_grid<T>(
     }
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(col_gap, row_gap);
+        ui.set_width(ui.available_width());
         let cols = columns.max(1);
-        let avail = ui.available_width();
+        let avail = (ui.available_width() - SCROLLBAR_GUTTER).max(1.0);
         let cell_width =
             ((avail - col_gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(1.0);
         for row in items.chunks(cols) {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(col_gap, row_gap);
                 for item in row {
                     ui.allocate_ui_with_layout(
                         egui::vec2(cell_width, 0.0),
@@ -423,4 +427,80 @@ pub(crate) fn section_title(ui: &mut Ui, palette: Palette, title: &str, count: O
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{left_grid, SCROLLBAR_GUTTER};
+    use eframe::egui;
+
+    #[test]
+    fn left_grid_rows_share_top_and_stretch_cells_with_scrollbar_room() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1600.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let heights = [
+            260.0_f32, 140.0, 190.0, 150.0, // ряд 0 разной высоты
+            310.0, 175.0, 240.0, 120.0, // ряд 1 разной высоты
+            125.0, 280.0, 165.0, 205.0, // ряд 2 разной высоты
+        ];
+        let mut tops = Vec::new();
+        let mut rights = Vec::new();
+        let mut widths = Vec::new();
+        let mut grid_avail = 0.0_f32;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    grid_avail = ui.available_width();
+                    left_grid(ui, &heights, 4, 16.0, 20.0, |cell_ui, height| {
+                        let (rect, _) = cell_ui.allocate_exact_size(
+                            egui::vec2(cell_ui.available_width(), *height),
+                            egui::Sense::hover(),
+                        );
+                        tops.push(rect.top());
+                        rights.push(rect.right());
+                        widths.push(rect.width());
+                    });
+                });
+        });
+
+        assert_eq!(tops.len(), heights.len());
+        let expected_cell_w = (grid_avail - SCROLLBAR_GUTTER - 3.0 * 16.0) / 4.0;
+        for (index, width) in widths.iter().enumerate() {
+            assert!(
+                (*width - expected_cell_w).abs() <= 1.0,
+                "ячейка {index} имеет ширину {width} вместо {expected_cell_w}"
+            );
+        }
+        for last_in_row in [3usize, 7, 11] {
+            assert!(
+                grid_avail - rights[last_in_row] >= SCROLLBAR_GUTTER - 1.0,
+                "справа от карточек не оставлено место под прокрутку (avail={grid_avail})"
+            );
+        }
+        for row in 0..3 {
+            let row_top = tops[row * 4];
+            for col in 0..4 {
+                assert!(
+                    (tops[row * 4 + col] - row_top).abs() <= 0.5,
+                    "верхние края ячеек ряда {row} разошлись: {tops:?}"
+                );
+            }
+        }
+        assert!(
+            (tops[4] - (tops[0] + 260.0 + 20.0)).abs() <= 1.0,
+            "после первого ряда появилась лишняя пустота: {tops:?}"
+        );
+        assert!(
+            (tops[8] - (tops[4] + 310.0 + 20.0)).abs() <= 1.0,
+            "после второго ряда появилась лишняя пустота: {tops:?}"
+        );
+    }
 }
