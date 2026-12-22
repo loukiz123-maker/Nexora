@@ -1,7 +1,9 @@
+mod app_sources;
 mod craft_projects;
 mod launcher_ui;
 mod ui;
 
+use app_sources::{AppSourcePreferences, SourceInstallConfirmation};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -607,6 +609,7 @@ struct AppState {
     status: String,
     error: bool,
     last_commit: String,
+    local_sha: String,
 }
 
 #[derive(Clone)]
@@ -1054,6 +1057,8 @@ enum Job {
     InspectApp(AppEntry),
     Install(AppEntry),
     InstallConfirmed(HubInstallConfirmation),
+    PrepareSourceInstall { app: AppEntry, clean_rebuild: bool },
+    InstallConfirmedSource(SourceInstallConfirmation),
     Update(AppEntry),
     Build(AppEntry),
     CleanBuild(AppEntry),
@@ -1085,6 +1090,7 @@ impl Job {
             | Job::CleanBuild(app)
             | Job::Remove(app) => Some(&app.name),
             Job::InstallConfirmed(confirm) => Some(&confirm.app_name),
+            Job::InstallConfirmedSource(confirm) => Some(&confirm.app_name),
             _ => None,
         }
     }
@@ -1112,6 +1118,7 @@ enum Event {
         errors: usize,
     },
     AppInfoReady(AppInfo),
+    SourceConfirmationReady(SourceInstallConfirmation),
     Log(String, String),
     Progress(String, f32, String),
     Finished(String, bool, String),
@@ -3390,6 +3397,9 @@ fn check_one_app_update(
     if !can_hub_git_update(app, paths) {
         return Err("Проверка обновлений Git из ветки каталога выполняется только для управляемой сборки Hub в папке Bin (внешние копии и Flatpak/системные пакеты обновляются своим источником)".into());
     }
+    if app_sources::supports_source_choice(app) {
+        return app_sources::check_selected_source_update(app, paths);
+    }
     let source = paths.app(app);
     if !source.join(".git").exists() {
         return Err(
@@ -3519,6 +3529,7 @@ fn check_apps(
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".local/bin");
     let usr_bin_dir = PathBuf::from("/usr/bin");
+    let app_source_prefs = app_sources::AppSourcePreferences::load_for_paths(paths);
     let mut states = HashMap::new();
     for app in &settings.apps {
         if shutdown.load(Ordering::Acquire) {
@@ -3562,6 +3573,19 @@ fn check_apps(
             state.last_commit.clear();
             state.update = false;
             update_cache.remove(&app.name);
+        }
+        if app_sources::supports_source_choice(app) {
+            let sel = app_source_prefs.selection_for(app);
+            let checkout = sel.checkout_dir(paths, app);
+            state.local_sha = app_sources::local_head_sha(&checkout).unwrap_or_default();
+            if checkout.join(".git").is_dir() {
+                state.last_commit = run_cmd("git", &["log", "-1", "--format=%cs"], Some(&checkout))
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .unwrap_or_default();
+            } else {
+                state.last_commit.clear();
+            }
         }
         states.insert(app.name.clone(), state);
     }
@@ -4877,6 +4901,19 @@ fn run_catalog_source_install(
     events: &Sender<Event>,
     cancel: &CancelSignal<'_>,
 ) {
+    if app_sources::supports_source_choice(app) {
+        app_sources::run_selected_source_flow(
+            app,
+            None,
+            app_sources::SourceRunMode::Normal,
+            native_cpu,
+            true,
+            paths,
+            events,
+            cancel,
+        );
+        return;
+    }
     if let Err(reason) = ensure_verified_install_source(app) {
         let _ = events.send(Event::Finished(app.name.clone(), false, reason));
         return;
@@ -6600,6 +6637,8 @@ fn card_install_channel_plan_text(
     prefs: &SourceChannelPreferences,
     origin: InstallOrigin,
     external_path: Option<&Path>,
+    source_prefs: &AppSourcePreferences,
+    local_checkout_sha: &str,
 ) -> String {
     let policy = default_source_policy(app);
     let preview_on = prefs.is_preview_enabled_for(app, &policy);
@@ -6655,6 +6694,15 @@ fn card_install_channel_plan_text(
         "Установка из проверенного источника карточки"
     };
 
+    if app_sources::supports_source_choice(app) {
+        return app_sources::selected_channel_plan_text(
+            app,
+            paths,
+            source_prefs,
+            local_checkout_sha,
+            origin == InstallOrigin::HubManaged,
+        );
+    }
     if let Some((repo, branch)) = source_git_repo(app).zip(source_branch(app)) {
         return format!(
             "План источника и канала перед установкой/обновлением (пока ничего не скачано и не поставлено):\n\
@@ -7050,6 +7098,53 @@ fn process_job(
                 }
             }
         }
+        Job::PrepareSourceInstall { app, clean_rebuild } => {
+            match app_sources::prepare_source_confirmation_for(&app, paths) {
+                Ok(mut confirm) => {
+                    confirm.clean_rebuild = clean_rebuild;
+                    let _ = events.send(Event::SourceConfirmationReady(confirm));
+                }
+                Err(error) => {
+                    let message = format!("План выбранного источника не подготовлен: {error}. Установка/сборка не запускались, переход на main не выполнялся, прежняя версия остаётся на месте.");
+                    send_log(events, paths, &app.name, message.clone());
+                    let _ = events.send(Event::Notice(message.clone()));
+                    let _ = events.send(Event::Finished(app.name.clone(), false, message));
+                }
+            }
+        }
+        Job::InstallConfirmedSource(confirm) => {
+            let current = settings
+                .apps
+                .iter()
+                .find(|entry| entry.name == confirm.app_name)
+                .cloned();
+            let Some(current) = current else {
+                let _ = events.send(Event::Finished(
+                    confirm.app_name.clone(),
+                    false,
+                    "Карточка программы из подтверждения больше не найдена в списке программ Hub; установка отменена".into(),
+                ));
+                return;
+            };
+            let mode = if confirm.clean_rebuild {
+                app_sources::SourceRunMode::CleanRebuild
+            } else {
+                app_sources::SourceRunMode::Normal
+            };
+            let ok = app_sources::run_selected_source_flow(
+                &current,
+                Some(&confirm),
+                mode,
+                settings.native_cpu,
+                true,
+                paths,
+                events,
+                &cancel,
+            );
+            if ok {
+                update_cache.insert(current.name.clone(), false);
+            }
+        }
         Job::Update(app) => {
             if is_archived_catalog_app(&app) || !catalog_install_enabled(&app) {
                 let message = catalog_block_reason(&app);
@@ -7081,6 +7176,22 @@ fn process_job(
                     }
                 }
             } else if source_branch(&app).is_some() {
+                if app_sources::supports_source_choice(&app) {
+                    let ok = app_sources::run_selected_source_flow(
+                        &app,
+                        None,
+                        app_sources::SourceRunMode::Normal,
+                        settings.native_cpu,
+                        true,
+                        paths,
+                        events,
+                        &cancel,
+                    );
+                    if ok {
+                        update_cache.insert(app.name.clone(), false);
+                    }
+                    return;
+                }
                 let _ = events.send(Event::Progress(
                     app.name.clone(),
                     0.08,
@@ -7118,6 +7229,19 @@ fn process_job(
                 let _ = events.send(Event::Finished(app.name.clone(), false, message));
                 return;
             }
+            if app_sources::supports_source_choice(&app) {
+                app_sources::run_selected_source_flow(
+                    &app,
+                    None,
+                    app_sources::SourceRunMode::Normal,
+                    settings.native_cpu,
+                    true,
+                    paths,
+                    events,
+                    &cancel,
+                );
+                return;
+            }
             let source = paths.app(&app);
             if !source.join(".git").exists() || !source.join("Cargo.toml").is_file() {
                 let _ = events.send(Event::Progress(
@@ -7141,6 +7265,19 @@ fn process_job(
             if let Some(external) = current_external_copy_runtime(&app, paths) {
                 let message = format!("На диске есть внешняя копия {} (источник не проверен). Пересборка без явного окна подтверждения «Установить версию Hub…» отменена; внешний файл и Bin/ не менялись.", external.display());
                 let _ = events.send(Event::Finished(app.name.clone(), false, message));
+                return;
+            }
+            if app_sources::supports_source_choice(&app) {
+                app_sources::run_selected_source_flow(
+                    &app,
+                    None,
+                    app_sources::SourceRunMode::CleanRebuild,
+                    settings.native_cpu,
+                    true,
+                    paths,
+                    events,
+                    &cancel,
+                );
                 return;
             }
             let source = paths.app(&app);
@@ -7569,7 +7706,13 @@ fn process_job(
                 let _ = events.send(Event::Notice("Архивная запись сохранена только как запись в настройках — папки исходников и действий для неё в Hub не ведутся.".into()));
                 return;
             }
-            let path = paths.app(&app);
+            let path = if app_sources::supports_source_choice(&app) {
+                app_sources::AppSourcePreferences::load_for_paths(paths)
+                    .selection_for(&app)
+                    .checkout_dir(paths, &app)
+            } else {
+                paths.app(&app)
+            };
             if !path.is_dir() {
                 let _ = events.send(Event::Notice(format!("Папка исходников Hub ещё не существует (программа ставится из пакета/релиза или исходники ещё не скачивались): {}", path.display())));
                 return;
@@ -8092,6 +8235,11 @@ struct Nexora {
     confirm_hub_install: Option<HubInstallConfirmation>,
     source_plans: HashMap<String, String>,
     channel_prefs: SourceChannelPreferences,
+    app_sources: AppSourcePreferences,
+    confirm_source_install: Option<SourceInstallConfirmation>,
+    custom_source_url_input: String,
+    custom_source_branch_input: String,
+    custom_source_form_for: String,
     craft_registry: craft_projects::CraftFolderRegistry,
     craft_files: Vec<craft_projects::CraftFileItem>,
     craft_scanned: bool,
@@ -8163,6 +8311,9 @@ impl Nexora {
         );
         let channel_prefs =
             SourceChannelPreferences::load(&source_channel_prefs_file(&paths.config));
+        let app_sources_file = app_sources::preferences_file(&paths.config);
+        let app_sources = AppSourcePreferences::initialize_defaults(&app_sources_file)
+            .unwrap_or_else(|_| AppSourcePreferences::load(&app_sources_file));
         Self {
             settings,
             paths,
@@ -8187,6 +8338,11 @@ impl Nexora {
             confirm_hub_install: None,
             source_plans: HashMap::new(),
             channel_prefs,
+            app_sources,
+            confirm_source_install: None,
+            custom_source_url_input: String::new(),
+            custom_source_branch_input: String::new(),
+            custom_source_form_for: String::new(),
             craft_registry,
             craft_files: Vec::new(),
             craft_scanned: false,
@@ -8475,6 +8631,7 @@ impl eframe::App for Nexora {
                     }
                     self.states = states;
                     self.app_version_cache.clear();
+                    self.app_sources = AppSourcePreferences::load_for_paths(&self.paths);
                 }
                 Event::UpdateCheckStarted { apps, total } => {
                     self.update_check = UpdateCheckUi {
@@ -8530,6 +8687,9 @@ impl eframe::App for Nexora {
                         format!("Проверка завершена: проверено {checked} из {total}; ошибок: {errors}. Подробности указаны в карточках программ и журнале")
                     };
                 }
+                Event::SourceConfirmationReady(confirm) => {
+                    self.confirm_source_install = Some(confirm);
+                }
                 Event::AppInfoReady(info) => {
                     self.app_info = Some(info);
                 }
@@ -8563,6 +8723,7 @@ impl eframe::App for Nexora {
                 Event::Finished(app, ok, status) => {
                     self.operations.finish(&app);
                     self.app_version_cache.clear();
+                    self.app_sources = AppSourcePreferences::load_for_paths(&self.paths);
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false;
                     state.progress = if ok { 1.0 } else { 0.0 };
@@ -8807,6 +8968,82 @@ impl eframe::App for Nexora {
             });
             if !open {
                 self.confirm_hub_install = None;
+            }
+        }
+        if let Some(confirm) = self.confirm_source_install.clone() {
+            let mut open = true;
+            egui::Window::new(format!("План и подтверждение источника — {}", confirm.app_name))
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(680.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(if confirm.is_custom {
+                                format!("{} — НЕ официальный и НЕ проверенный Hub источник", app_sources::CUSTOM_SOURCE_LABEL)
+                            } else {
+                                "Выбран источник из каталога для этой карточки (см. канал и ветку ниже)".to_string()
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(if confirm.is_custom { palette.warning } else { palette.accent }),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(palette.sunken)
+                        .corner_radius(6.0)
+                        .inner_margin(10.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for line in [
+                                format!("Источник (URL репозитория): {}", confirm.repo_url),
+                                format!("Канал / метка источника: {}", confirm.channel_name),
+                                format!("Метка источника: {}", confirm.source_label),
+                                format!("Ветка / ref: {}", confirm.branch),
+                                format!("Целевой SHA (актуальный HEAD выбранной ветки на сервере сейчас): {}", confirm.resolved_sha),
+                                format!(
+                                    "Локальный SHA клона выбранного источника (до сборки): {}",
+                                    confirm.local_sha.as_deref().unwrap_or("клон этой ветки ещё не создан — будет склонирован в отдельную папку")
+                                ),
+                                format!(
+                                    "SHA прежней установленной версии: {}",
+                                    confirm.installed_sha.as_deref().unwrap_or("не записан для текущего бинарника")
+                                ),
+                                format!("Cargo-пакет / бинарник: {} / {} (проверяются cargo metadata до сборки)", confirm.package_name, confirm.binary),
+                                format!("Куда ставится (только Bin/ Hub, атомарно с бэкапом после успешной сборки): {}", confirm.target_bin.display()),
+                            ] {
+                                ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(12.0).color(palette.ink)).wrap());
+                                ui.add_space(3.0);
+                            }
+                        });
+                    if !confirm.is_custom && confirm.branch == app_sources::STUDIO_PREVIEW_BRANCH {
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(egui::RichText::new(app_sources::studio_preview_warning()).size(12.0).color(palette.warning)).wrap());
+                    }
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(egui::RichText::new("Правила безопасности: старый клон другого источника/ветки не удаляется (сборка в отдельной папке). Грязный локальный клон никогда не очищается. При ошибке сети, неверном URL/ветке, неверном пакете/бинарнике или неудачной сборке нет перехода на main — прежний бинарник в Bin/ не меняется и остаётся запускаемым. Внешние файлы (~/.local/bin и др.), проекты пользователя, медиа и настройки не трогаются; Hub не открывает и не сохраняет проекты.").size(12.0).color(palette.muted)).wrap());
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(egui::Button::new("Подтверждаю URL, ветку/ref и SHA — выполнить").fill(palette.action)).clicked() {
+                            let st_status = format!("Сборка и атомарная установка из выбранного источника (SHA {})…", confirm.resolved_sha.chars().take(12).collect::<String>());
+                            if self.enqueue_job(Job::InstallConfirmedSource(confirm.clone())) {
+                                let st = self.states.entry(confirm.app_name.clone()).or_default();
+                                st.busy = true;
+                                st.error = false;
+                                st.status = st_status;
+                            }
+                            self.confirm_source_install = None;
+                        }
+                        if ui.button("Отмена (ничего не менять)").clicked() {
+                            self.confirm_source_install = None;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_source_install = None;
             }
         }
         if let Some(name) = self.show_logs.clone() {

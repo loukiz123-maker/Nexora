@@ -1,4 +1,5 @@
 use super::{theme, AppsFilter, AppsSort};
+use crate::app_sources::{AppSourceChoice, AppSourcePreferences};
 use crate::{
     build_hub_install_confirmation, card_install_channel_plan_text, card_origin_explanation,
     card_source_plan_preview, catalog_availability, catalog_block_reason, catalog_install_enabled,
@@ -669,7 +670,14 @@ impl crate::Nexora {
         if let Some(cached) = self.app_version_cache.get(&app.name) {
             return cached.clone();
         }
-        let cargo_version = fs::read_to_string(self.paths.app(app).join("Cargo.toml"))
+        let manifest_dir = if crate::app_sources::supports_source_choice(app) {
+            self.app_sources
+                .selection_for(app)
+                .checkout_dir(&self.paths, app)
+        } else {
+            self.paths.app(app)
+        };
+        let cargo_version = fs::read_to_string(manifest_dir.join("Cargo.toml"))
             .ok()
             .and_then(|text| package_version_from_cargo_toml(&text));
         let label = card_version_label(app, cargo_version.as_deref());
@@ -678,7 +686,51 @@ impl crate::Nexora {
         label
     }
 
+    pub(crate) fn request_selected_source_confirmation(
+        &mut self,
+        app: &AppEntry,
+        clean_rebuild: bool,
+    ) {
+        if !crate::app_sources::supports_source_choice(app) {
+            self.notice = "Для этой карточки выбор Git-источника недоступен: она использует официальный пакетный источник или файл релиза с проверкой SHA-256.".into();
+            return;
+        }
+        self.confirm_source_install = None;
+        let _ = self.enqueue_job(Job::PrepareSourceInstall {
+            app: app.clone(),
+            clean_rebuild,
+        });
+    }
+
+    pub(crate) fn apply_app_source_choice(&mut self, app: &AppEntry, choice: AppSourceChoice) {
+        let file = crate::app_sources::preferences_file(&self.paths.config);
+        match AppSourcePreferences::set_choice_for_app(&file, &app.name, choice) {
+            Ok(()) => {
+                self.app_sources = AppSourcePreferences::load_for_paths(&self.paths);
+                self.app_version_cache.clear();
+                self.source_plans.remove(&app.name);
+                self.confirm_source_install = None;
+                let sel = self.app_sources.selection_for(app);
+                self.notice = format!(
+                    "Для «{}» сохранён источник/канал (не влияет на другие карточки): {} · ветка {} · URL {}",
+                    app.name,
+                    sel.channel_name(),
+                    sel.branch,
+                    sel.repo_url
+                );
+                let _ = self.enqueue_job(Job::Scan);
+            }
+            Err(error) => {
+                self.notice = format!("Выбор источника не сохранён: {error}");
+            }
+        }
+    }
+
     pub(crate) fn run_main_action(&mut self, app: &AppEntry, state: &crate::AppState, action: u8) {
+        if crate::app_sources::supports_source_choice(app) && matches!(action, 2 | 4 | 5 | 6) {
+            self.request_selected_source_confirmation(app, false);
+            return;
+        }
         match action {
             2 => {
                 if self.enqueue_job(Job::Update(app.clone())) {
@@ -729,6 +781,17 @@ impl crate::Nexora {
     }
 
     pub(crate) fn build_source_plan_preview(&mut self, app: &AppEntry, state: &crate::AppState) {
+        if crate::app_sources::supports_source_choice(app) {
+            let text = crate::app_sources::selected_channel_plan_text(
+                app,
+                &self.paths,
+                &self.app_sources,
+                &state.local_sha,
+                state.origin == InstallOrigin::HubManaged,
+            );
+            self.source_plans.insert(app.name.clone(), text);
+            return;
+        }
         match card_source_plan_preview(
             app,
             &self.paths,
@@ -769,8 +832,15 @@ impl crate::Nexora {
             state.origin,
             InstallOrigin::HubManaged | InstallOrigin::Flatpak | InstallOrigin::SystemPackage
         );
-        let source_exists =
-            source_branch(app).is_some() && self.paths.app(app).join("Cargo.toml").is_file();
+        let source_exists = if crate::app_sources::supports_source_choice(app) {
+            self.app_sources
+                .selection_for(app)
+                .checkout_dir(&self.paths, app)
+                .join("Cargo.toml")
+                .is_file()
+        } else {
+            source_branch(app).is_some() && self.paths.app(app).join("Cargo.toml").is_file()
+        };
 
         macro_rules! item {
             ($enabled:expr, $label:expr, $body:block) => {{
@@ -810,7 +880,9 @@ impl crate::Nexora {
                 hub_managed && !state.busy && install_enabled,
                 "Обновить / пересобрать версию Hub в Bin/",
                 {
-                    if self.enqueue_job(Job::Update(app.clone())) {
+                    if crate::app_sources::supports_source_choice(app) {
+                        self.request_selected_source_confirmation(app, false);
+                    } else if self.enqueue_job(Job::Update(app.clone())) {
                         let st = self.states.entry(app.name.clone()).or_default();
                         st.busy = true;
                         st.error = false;
@@ -821,10 +893,14 @@ impl crate::Nexora {
         }
         if !is_external_catalog_app(app) {
             item!(
-                source_exists && !state.busy && install_enabled,
+                (source_exists || crate::app_sources::supports_source_choice(app))
+                    && !state.busy
+                    && install_enabled,
                 "Пересобрать с нуля в Bin/",
                 {
-                    if self.enqueue_job(Job::CleanBuild(app.clone())) {
+                    if crate::app_sources::supports_source_choice(app) {
+                        self.request_selected_source_confirmation(app, true);
+                    } else if self.enqueue_job(Job::CleanBuild(app.clone())) {
                         let st = self.states.entry(app.name.clone()).or_default();
                         st.busy = true;
                         st.error = false;
@@ -929,11 +1005,25 @@ impl crate::Nexora {
         let availability = catalog_availability(&app);
         let package_pending =
             system_package(&app).is_some_and(|package| self.pending_packages.contains(package));
-        let source_exists =
-            source_branch(&app).is_some() && self.paths.app(&app).join("Cargo.toml").is_file();
+        let source_choice_card = crate::app_sources::supports_source_choice(&app);
+        let source_exists = if source_choice_card {
+            self.app_sources
+                .selection_for(&app)
+                .checkout_dir(&self.paths, &app)
+                .join("Cargo.toml")
+                .is_file()
+        } else {
+            source_branch(&app).is_some() && self.paths.app(&app).join("Cargo.toml").is_file()
+        };
         let model = programs_card_model(&app, &state);
         let short_desc = short_card_description(&app.name);
-        let version_text = self.app_version_text(&app);
+        let version_text = if source_choice_card {
+            self.app_sources
+                .selection_for(&app)
+                .card_channel_branch_text()
+        } else {
+            self.app_version_text(&app)
+        };
         let texture = self.app_icon_texture(ui.ctx(), &app);
         let spec = main_button_spec(&app, &state, package_pending, source_exists);
         let status_color = status_color_for(palette, &state, availability);
@@ -943,7 +1033,23 @@ impl crate::Nexora {
                 ext.display()
             )
         });
-        let version_tip = format!("{version_text} · {0}", model.source_text);
+        let version_tip = if source_choice_card {
+            let sel = self.app_sources.selection_for(&app);
+            format!(
+                "Канал: {} · Ветка/ref: {} · Источник (URL): {} · Метка: {}{}",
+                sel.channel_name(),
+                sel.branch,
+                sel.repo_url,
+                sel.source_label(),
+                if sel.is_preview_channel() {
+                    format!("\n{}", crate::app_sources::studio_preview_warning())
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            format!("{version_text} · {0}", model.source_text)
+        };
 
         let card_out = theme::card_frame(palette)
             .inner_margin(egui::Margin::same(12))
@@ -1187,6 +1293,288 @@ impl crate::Nexora {
     }
 }
 
+fn app_source_choice_section(
+    ui: &mut egui::Ui,
+    palette: theme::Palette,
+    nexora: &mut crate::Nexora,
+    app: &AppEntry,
+    state: &crate::AppState,
+) {
+    if !crate::app_sources::supports_source_choice(app) {
+        return;
+    }
+    let selection = nexora.app_sources.selection_for(app);
+    let channel_color = if selection.is_custom {
+        palette.warning
+    } else {
+        palette.accent
+    };
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Сейчас выбрано для этой карточки: {} (канал: {}, ветка/ref: {})",
+                selection.channel_name(),
+                selection.channel_name(),
+                selection.branch
+            ))
+            .size(13.0)
+            .strong()
+            .color(channel_color),
+        )
+        .wrap(),
+    );
+    ui.add_space(3.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!("Метка источника: {}", selection.source_label()))
+                .size(12.0)
+                .color(palette.muted),
+        )
+        .wrap(),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!("URL источника: {}", selection.repo_url))
+                .size(12.0)
+                .color(palette.ink)
+                .monospace(),
+        )
+        .wrap(),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Ветка / ref для проверки и обновлений: {}",
+                selection.branch
+            ))
+            .size(12.0)
+            .color(palette.ink)
+            .monospace(),
+        )
+        .wrap(),
+    );
+    let local_sha_text = if state.local_sha.trim().is_empty() {
+        "клон этой ветки ещё не создан (будет создан отдельно)".to_string()
+    } else {
+        state.local_sha.clone()
+    };
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Локальный SHA клона выбранного источника: {local_sha_text}"
+            ))
+            .size(12.0)
+            .color(palette.muted)
+            .monospace(),
+        )
+        .wrap(),
+    );
+    let installed_text = nexora
+        .app_sources
+        .installed
+        .get(&app.name)
+        .map(|rec| {
+            format!(
+                "{} (ветка/ref {}, источник {})",
+                rec.commit_sha, rec.branch, rec.repo_url
+            )
+        })
+        .unwrap_or_else(|| {
+            "запись установленного SHA появится после установки из этого источника".to_string()
+        });
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!("Установленный SHA: {installed_text}"))
+                .size(12.0)
+                .color(palette.muted)
+                .monospace(),
+        )
+        .wrap(),
+    );
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Папка клона этой ветки: {} (старый клон при смене источника НЕ удаляется и НЕ перезаписывается)",
+                selection.checkout_dir(&nexora.paths, app).display()
+            ))
+            .size(11.5)
+            .color(palette.muted),
+        )
+        .wrap(),
+    );
+
+    if crate::app_sources::supports_studio_presets(app) {
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(egui::RichText::new("Пресеты источника для NexoraStudio (Stable и Preview раздельно; на другие карточки не влияют):").size(12.5).color(palette.ink)).wrap());
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            let stable_active = !selection.is_custom && selection.branch == crate::STUDIO_BRANCH;
+            if theme::button(
+                ui,
+                "Stable — ветка main",
+                if stable_active {
+                    theme::ButtonStyle::Primary
+                } else {
+                    theme::ButtonStyle::Outline
+                },
+                true,
+                180.0,
+            )
+            .on_hover_text(format!(
+                "Репозиторий {} · стабильная ветка {}",
+                crate::STUDIO_REPO,
+                crate::STUDIO_BRANCH
+            ))
+            .clicked()
+            {
+                nexora.apply_app_source_choice(app, AppSourceChoice::Stable);
+                nexora.custom_source_branch_input = crate::STUDIO_BRANCH.to_string();
+            }
+            if theme::button(
+                ui,
+                &format!("Preview — {}", crate::app_sources::STUDIO_PREVIEW_BRANCH),
+                if !selection.is_custom && selection.is_preview_channel() {
+                    theme::ButtonStyle::Primary
+                } else {
+                    theme::ButtonStyle::Outline
+                },
+                true,
+                340.0,
+            )
+            .on_hover_text(
+                "Выбрать точный ref Preview (НЕ стабильный релиз; ветка не влита в main)",
+            )
+            .clicked()
+            {
+                nexora.apply_app_source_choice(app, AppSourceChoice::Preview);
+                nexora.custom_source_branch_input =
+                    crate::app_sources::STUDIO_PREVIEW_BRANCH.to_string();
+            }
+        });
+    }
+
+    if selection.is_preview_channel()
+        || selection.branch == crate::app_sources::STUDIO_PREVIEW_BRANCH
+    {
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Предупреждение Preview: {}",
+                    crate::app_sources::studio_preview_warning()
+                ))
+                .size(12.0)
+                .strong()
+                .color(palette.warning),
+            )
+            .wrap(),
+        );
+    }
+
+    if crate::app_sources::supports_custom_git_source(app) {
+        ui.add_space(10.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!(
+                    "Пользовательский источник — метка всегда: «{}»",
+                    crate::app_sources::CUSTOM_SOURCE_LABEL
+                ))
+                .size(12.5)
+                .strong()
+                .color(palette.warning),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::app_sources::custom_git_source_explanation())
+                    .size(11.5)
+                    .color(palette.muted),
+            )
+            .wrap(),
+        );
+        if nexora.custom_source_form_for != app.name {
+            nexora.custom_source_form_for = app.name.clone();
+            nexora.custom_source_url_input = selection.repo_url.clone();
+            nexora.custom_source_branch_input = selection.branch.clone();
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("URL Git-репозитория:")
+                    .size(12.0)
+                    .color(palette.ink),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut nexora.custom_source_url_input)
+                    .desired_width(440.0)
+                    .hint_text("https://github.com/…/repo.git"),
+            );
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Ветка / ref:")
+                    .size(12.0)
+                    .color(palette.ink),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut nexora.custom_source_branch_input)
+                    .desired_width(340.0)
+                    .hint_text("точное имя ветки, например feature-x или main"),
+            );
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            if theme::button(ui, "Сохранить пользовательский источник", theme::ButtonStyle::Outline, true, 260.0)
+                .on_hover_text("Перед установкой/обновлением всё равно откроется окно явного подтверждения с URL, веткой/ref и точным SHA")
+                .clicked()
+            {
+                let url = nexora.custom_source_url_input.trim().to_string();
+                let branch = nexora.custom_source_branch_input.trim().to_string();
+                match crate::app_sources::validate_custom_input(&url, &branch) {
+                    Ok(()) => nexora.apply_app_source_choice(app, AppSourceChoice::Custom { repo_url: url, branch }),
+                    Err(reason) => nexora.notice = format!("Пользовательский источник не сохранён: {reason}"),
+                }
+            }
+        });
+    }
+
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+        if theme::button(
+            ui,
+            "Установить / обновить выбранный источник (план с SHA)…",
+            theme::ButtonStyle::Primary,
+            !state.busy && catalog_install_enabled(app),
+            320.0,
+        )
+        .clicked()
+        {
+            nexora.request_selected_source_confirmation(app, false);
+        }
+        if state.origin == InstallOrigin::HubManaged {
+            if theme::button(
+                ui,
+                "Проверить remote HEAD выбранной ветки",
+                theme::ButtonStyle::Outline,
+                !state.busy && !nexora.update_check.running,
+                270.0,
+            )
+            .on_hover_text("Сначала запрашивает актуальный HEAD выбранной ветки на сервере (git ls-remote), а не из старого локального клона")
+            .clicked()
+            {
+                nexora.request_update_check(Some(app.clone()));
+            }
+        }
+    });
+    ui.add(egui::Label::new(egui::RichText::new("Кнопка открывает окно плана/подтверждения с URL, каналом, веткой, локальным SHA клона и актуальным целевым SHA на сервере. Для источника пользователя метка там — точная «Источник пользователя / не проверен».").size(11.5).color(palette.muted)).wrap());
+}
+
 fn program_page(
     nexora: &mut crate::Nexora,
     ui: &mut egui::Ui,
@@ -1200,12 +1588,40 @@ fn program_page(
     let availability = catalog_availability(&app);
     let package_pending =
         system_package(&app).is_some_and(|package| nexora.pending_packages.contains(package));
-    let source_exists =
-        source_branch(&app).is_some() && nexora.paths.app(&app).join("Cargo.toml").is_file();
+    let source_choice_page = crate::app_sources::supports_source_choice(&app);
+    let source_exists = if source_choice_page {
+        nexora
+            .app_sources
+            .selection_for(&app)
+            .checkout_dir(&nexora.paths, &app)
+            .join("Cargo.toml")
+            .is_file()
+    } else {
+        source_branch(&app).is_some() && nexora.paths.app(&app).join("Cargo.toml").is_file()
+    };
     let install_enabled = catalog_install_enabled(&app);
     let spec = main_button_spec(&app, &state, package_pending, source_exists);
     let status_color = status_color_for(palette, &state, availability);
-    let explanation = card_origin_explanation(&app, state.origin, state.origin_path.as_deref());
+    let explanation = if source_choice_page {
+        let sel = nexora.app_sources.selection_for(&app);
+        if sel.is_custom {
+            format!(
+                "{}: сборка идёт из указанного пользователем репозитория {} (ветка/ref {}), но проверяются только Cargo-пакет и бинарник карточки. Этот источник НЕ официальный и НЕ проверен Hub.",
+                crate::app_sources::CUSTOM_SOURCE_LABEL,
+                sel.repo_url,
+                sel.branch
+            )
+        } else {
+            format!(
+                "Для этой карточки отдельно выбран канал {} (ветка {} из репозитория {}). Клон хранится в отдельной папке источника, бинарник ставится только в Bin/ Hub атомарно после успешной сборки.",
+                sel.channel_name(),
+                sel.branch,
+                sel.repo_url
+            )
+        }
+    } else {
+        card_origin_explanation(&app, state.origin, state.origin_path.as_deref())
+    };
     let source_plan_text = card_install_channel_plan_text(
         &app,
         &nexora.paths,
@@ -1215,6 +1631,8 @@ fn program_page(
             .external_path
             .as_deref()
             .or(state.origin_path.as_deref()),
+        &nexora.app_sources,
+        &state.local_sha,
     );
     let reason = catalog_block_reason(&app);
 
@@ -1449,8 +1867,8 @@ fn program_page(
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(format!(
-                                            "Дата последнего коммита управляемого клона исходников Hub (Apps/{}): {}",
-                                            app.name, state.last_commit
+                                            "Дата последнего коммита клона выбранного источника Hub: {}",
+                                            state.last_commit
                                         ))
                                         .size(12.0)
                                         .color(palette.muted)
@@ -1459,6 +1877,15 @@ fn program_page(
                                     .wrap(),
                                 );
                             }
+                        });
+                    });
+
+                    ui.add_space(12.0);
+                    theme::card_frame(palette).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::top_down_left(ui, |ui| {
+                            theme::section_title(ui, palette, "Источник и канал обновлений", None);
+                            app_source_choice_section(ui, palette, nexora, &app, &state);
                         });
                     });
 

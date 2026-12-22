@@ -144,6 +144,19 @@ impl crate::Nexora {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
+                                "Выбор источника и канала для каждой программы отдельно (и свои URL/ветка для Git-сборок) делается на странице программы в блоке «Источник и канал обновлений» и хранится в файле {}. Для этого тестового обновления для NexoraStudio изначально выбран и сохранён канал Preview. {}",
+                                crate::app_sources::preferences_file(&self.paths.config).display(),
+                                crate::app_sources::studio_preview_warning()
+                            ))
+                            .size(12.0)
+                            .color(palette.warning),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
                                 "Сейчас в списке явно выбранных пользователем для Preview: {} программ.",
                                 self.channel_prefs.preview_apps.len()
                             ))
