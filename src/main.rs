@@ -838,6 +838,12 @@ fn card_origin_explanation(
     }
 }
 
+fn can_check_selected_source_update(app: &AppEntry) -> bool {
+    app_sources::supports_source_choice(app)
+        && catalog_install_enabled(app)
+        && !is_archived_catalog_app(app)
+}
+
 fn can_hub_git_update(app: &AppEntry, paths: &AppPaths) -> bool {
     catalog_install_enabled(app)
         && !is_archived_catalog_app(app)
@@ -1119,6 +1125,7 @@ enum Event {
     },
     AppInfoReady(AppInfo),
     SourceConfirmationReady(SourceInstallConfirmation),
+    SourceRemoteShaChecked(app_sources::SelectedRemoteCheck),
     Log(String, String),
     Progress(String, f32, String),
     Finished(String, bool, String),
@@ -3427,7 +3434,7 @@ fn run_update_checks(
 ) {
     let apps: Vec<AppEntry> = match only {
         Some(app) => {
-            if can_hub_git_update(&app, paths) {
+            if can_hub_git_update(&app, paths) || can_check_selected_source_update(&app) {
                 vec![app]
             } else {
                 Vec::new()
@@ -3436,7 +3443,7 @@ fn run_update_checks(
         None => settings
             .apps
             .iter()
-            .filter(|app| can_hub_git_update(app, paths))
+            .filter(|app| can_hub_git_update(app, paths) || can_check_selected_source_update(app))
             .cloned()
             .collect(),
     };
@@ -3454,28 +3461,74 @@ fn run_update_checks(
             completed: checked,
             total,
         });
-        match check_one_app_update(app, paths, cancel) {
-            Ok(update) => {
-                update_cache.insert(app.name.clone(), update);
-                let _ = events.send(Event::UpdateCheckResult {
-                    app: app.name.clone(),
-                    update: Some(update),
-                    error: None,
-                });
+        if app_sources::supports_source_choice(app) {
+            match app_sources::check_selected_source_snapshot(app, paths) {
+                Ok(check) => {
+                    update_cache.insert(app.name.clone(), check.update_available);
+                    send_log(
+                        events,
+                        paths,
+                        &app.name,
+                        format!(
+                            "Проверка выбранного источника: URL {} · ветка/ref {} · целевой SHA на сервере {} · локальный SHA клона {} — {}.",
+                            check.repo_url,
+                            check.branch,
+                            check.remote_sha,
+                            check.local_sha.as_deref().unwrap_or("клон выбранной ветки ещё не создан"),
+                            if check.update_available { "доступна установка/обновление из выбранной ветки" } else { "изменений относительно локального/установленного SHA нет" }
+                        ),
+                    );
+                    let _ = events.send(Event::SourceRemoteShaChecked(check.clone()));
+                    let _ = events.send(Event::UpdateCheckResult {
+                        app: app.name.clone(),
+                        update: Some(check.update_available),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    errors += 1;
+                    send_log(
+                        events,
+                        paths,
+                        &app.name,
+                        format!(
+                            "Проверка выбранного источника (ветка {}, URL {}) НЕ выполнена: {}. Перехода на main нет, целевой SHA не угадывается.",
+                            app_sources::AppSourcePreferences::load_for_paths(paths).selection_for(app).branch,
+                            app_sources::AppSourcePreferences::load_for_paths(paths).selection_for(app).repo_url,
+                            error
+                        ),
+                    );
+                    let _ = events.send(Event::UpdateCheckResult {
+                        app: app.name.clone(),
+                        update: None,
+                        error: Some(error),
+                    });
+                }
             }
-            Err(error) => {
-                errors += 1;
-                send_log(
-                    events,
-                    paths,
-                    &app.name,
-                    format!("Проверка обновления не выполнена: {error}"),
-                );
-                let _ = events.send(Event::UpdateCheckResult {
-                    app: app.name.clone(),
-                    update: None,
-                    error: Some(error),
-                });
+        } else {
+            match check_one_app_update(app, paths, cancel) {
+                Ok(update) => {
+                    update_cache.insert(app.name.clone(), update);
+                    let _ = events.send(Event::UpdateCheckResult {
+                        app: app.name.clone(),
+                        update: Some(update),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    errors += 1;
+                    send_log(
+                        events,
+                        paths,
+                        &app.name,
+                        format!("Проверка обновления не выполнена: {error}"),
+                    );
+                    let _ = events.send(Event::UpdateCheckResult {
+                        app: app.name.clone(),
+                        update: None,
+                        error: Some(error),
+                    });
+                }
             }
         }
         checked = index + 1;
@@ -7102,6 +7155,19 @@ fn process_job(
             match app_sources::prepare_source_confirmation_for(&app, paths) {
                 Ok(mut confirm) => {
                     confirm.clean_rebuild = clean_rebuild;
+                    let _ = events.send(Event::SourceRemoteShaChecked(
+                        app_sources::SelectedRemoteCheck {
+                            app_name: confirm.app_name.clone(),
+                            repo_url: confirm.repo_url.clone(),
+                            branch: confirm.branch.clone(),
+                            remote_sha: confirm.resolved_sha.clone(),
+                            local_sha: confirm.local_sha.clone(),
+                            update_available: app_sources::update_available_for(
+                                &confirm.resolved_sha,
+                                confirm.installed_sha.as_deref(),
+                            ),
+                        },
+                    ));
                     let _ = events.send(Event::SourceConfirmationReady(confirm));
                 }
                 Err(error) => {
@@ -8237,6 +8303,7 @@ struct Nexora {
     channel_prefs: SourceChannelPreferences,
     app_sources: AppSourcePreferences,
     confirm_source_install: Option<SourceInstallConfirmation>,
+    source_remote_shas: HashMap<String, app_sources::SelectedRemoteCheck>,
     custom_source_url_input: String,
     custom_source_branch_input: String,
     custom_source_form_for: String,
@@ -8340,6 +8407,7 @@ impl Nexora {
             channel_prefs,
             app_sources,
             confirm_source_install: None,
+            source_remote_shas: HashMap::new(),
             custom_source_url_input: String::new(),
             custom_source_branch_input: String::new(),
             custom_source_form_for: String::new(),
@@ -8424,11 +8492,12 @@ impl Nexora {
                 .iter()
                 .find(|item| item.name == app.name && item.repo == app.repo)
                 .filter(|item| {
-                    can_hub_git_update(item, &self.paths)
+                    (can_hub_git_update(item, &self.paths)
                         && self
                             .states
                             .get(&item.name)
-                            .is_some_and(|state| state.origin == InstallOrigin::HubManaged)
+                            .is_some_and(|state| state.origin == InstallOrigin::HubManaged))
+                        || can_check_selected_source_update(item)
                 })
                 .cloned()
                 .into_iter()
@@ -8437,7 +8506,9 @@ impl Nexora {
                 .settings
                 .apps
                 .iter()
-                .filter(|item| can_hub_git_update(item, &self.paths))
+                .filter(|item| {
+                    can_hub_git_update(item, &self.paths) || can_check_selected_source_update(item)
+                })
                 .cloned()
                 .collect(),
         };
@@ -8689,6 +8760,10 @@ impl eframe::App for Nexora {
                 }
                 Event::SourceConfirmationReady(confirm) => {
                     self.confirm_source_install = Some(confirm);
+                }
+                Event::SourceRemoteShaChecked(check) => {
+                    self.source_remote_shas
+                        .insert(check.app_name.clone(), check);
                 }
                 Event::AppInfoReady(info) => {
                     self.app_info = Some(info);

@@ -686,6 +686,66 @@ impl crate::Nexora {
         label
     }
 
+    pub(crate) fn selected_remote_cached(
+        &self,
+        app: &AppEntry,
+        selection: &crate::app_sources::GitSourceSelection,
+    ) -> Option<&crate::app_sources::SelectedRemoteCheck> {
+        self.source_remote_shas.get(&app.name).filter(|check| {
+            check.repo_url == selection.repo_url && check.branch == selection.branch
+        })
+    }
+
+    fn source_choice_card_text(&self, app: &AppEntry, state: &crate::AppState) -> (String, String) {
+        let sel = self.app_sources.selection_for(app);
+        let local_full = if state.local_sha.trim().is_empty() {
+            "клон выбранной ветки ещё не создан (локальный SHA пока неизвестен)".to_string()
+        } else {
+            state.local_sha.trim().to_string()
+        };
+        let local_short = if state.local_sha.trim().len() >= 8 {
+            format!(
+                "лок. SHA {}",
+                state.local_sha.trim().chars().take(10).collect::<String>()
+            )
+        } else {
+            "лок. SHA: клона нет".to_string()
+        };
+        let (target_full, target_short) = match self.selected_remote_cached(app, &sel) {
+            Some(check) if crate::is_valid_commit_sha(&check.remote_sha) => {
+                let short = format!("цель {}", check.remote_sha.chars().take(10).collect::<String>());
+                (
+                    format!("{} (получен проверкой выбранной ветки)", check.remote_sha),
+                    short,
+                )
+            }
+            _ => (
+                format!(
+                    "ещё не получен (сервер для ветки «{}» в этой сессии ещё не запрашивался или проверка не удалась — нажмите «Проверить обновление»)",
+                    sel.branch
+                ),
+                "цель: ещё не получена".to_string(),
+            ),
+        };
+        let line = format!("{local_short} · {target_short}");
+        let tip = format!(
+            "{}\nКанал: {}\nПолный ref (ветка): {}\nМетка источника: {}\nURL источника: {}\nЛокальный SHA: {}\nЦелевой SHA на сервере: {}{}",
+            sel.card_channel_branch_text(),
+            sel.channel_name(),
+            sel.branch,
+            sel.source_label(),
+            sel.repo_url,
+            local_full,
+            target_full,
+            if sel.is_preview_channel() {
+                format!("\n\n{}", crate::app_sources::studio_preview_warning())
+            } else {
+                String::new()
+            },
+        );
+        (line, tip)
+    }
+
     pub(crate) fn request_selected_source_confirmation(
         &mut self,
         app: &AppEntry,
@@ -708,6 +768,7 @@ impl crate::Nexora {
             Ok(()) => {
                 self.app_sources = AppSourcePreferences::load_for_paths(&self.paths);
                 self.app_version_cache.clear();
+                self.source_remote_shas.remove(&app.name);
                 self.source_plans.remove(&app.name);
                 self.confirm_source_install = None;
                 let sel = self.app_sources.selection_for(app);
@@ -1024,6 +1085,14 @@ impl crate::Nexora {
         } else {
             self.app_version_text(&app)
         };
+        let mut source_card_details_tip = None;
+        let short_desc = if source_choice_card {
+            let (line, tip) = self.source_choice_card_text(&app, &state);
+            source_card_details_tip = Some(tip);
+            line
+        } else {
+            short_desc
+        };
         let texture = self.app_icon_texture(ui.ctx(), &app);
         let spec = main_button_spec(&app, &state, package_pending, source_exists);
         let status_color = status_color_for(palette, &state, availability);
@@ -1033,20 +1102,8 @@ impl crate::Nexora {
                 ext.display()
             )
         });
-        let version_tip = if source_choice_card {
-            let sel = self.app_sources.selection_for(&app);
-            format!(
-                "Канал: {} · Ветка/ref: {} · Источник (URL): {} · Метка: {}{}",
-                sel.channel_name(),
-                sel.branch,
-                sel.repo_url,
-                sel.source_label(),
-                if sel.is_preview_channel() {
-                    format!("\n{}", crate::app_sources::studio_preview_warning())
-                } else {
-                    String::new()
-                }
-            )
+        let version_tip = if let Some(tip) = source_card_details_tip.clone() {
+            tip
         } else {
             format!("{version_text} · {0}", model.source_text)
         };
@@ -1209,10 +1266,14 @@ impl crate::Nexora {
                     "{}\n{}\n{}\nНажмите, чтобы открыть страницу программы",
                     model.title, model.status_text, version_tip
                 ));
-                desc_open.on_hover_text(format!(
-                    "{}\n\nНажмите, чтобы открыть страницу программы",
-                    model.description
-                ));
+                desc_open.on_hover_text(if let Some(tip) = source_card_details_tip.clone() {
+                    tip
+                } else {
+                    format!(
+                        "{}\n\nНажмите, чтобы открыть страницу программы",
+                        model.description
+                    )
+                });
 
                 if state.busy {
                     let bar_w = r.width() * state.progress.clamp(0.0, 1.0);
@@ -1355,7 +1416,7 @@ fn app_source_choice_section(
         .wrap(),
     );
     let local_sha_text = if state.local_sha.trim().is_empty() {
-        "клон этой ветки ещё не создан (будет создан отдельно)".to_string()
+        "ещё не известен — клон этой выбранной ветки локально ещё не создан".to_string()
     } else {
         state.local_sha.clone()
     };
@@ -1366,6 +1427,29 @@ fn app_source_choice_section(
             ))
             .size(12.0)
             .color(palette.muted)
+            .monospace(),
+        )
+        .wrap(),
+    );
+    let target_sha_text = match nexora.selected_remote_cached(app, &selection) {
+        Some(check) if crate::is_valid_commit_sha(&check.remote_sha) => {
+            format!(
+                "{} (ветка «{}» с {}, получен проверкой)",
+                check.remote_sha, check.branch, check.repo_url
+            )
+        }
+        _ => format!(
+            "ещё не получен — Hub не угадывает целевой SHA: нажмите «Проверить обновление» ниже (для ветки «{}» из {} сервер в этой сессии ещё не опрашивался или проверка не удалась)",
+            selection.branch, selection.repo_url
+        ),
+    };
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(format!(
+                "Целевой SHA от выбранного источника (remote HEAD выбранного ref): {target_sha_text}"
+            ))
+            .size(12.0)
+            .color(palette.ink)
             .monospace(),
         )
         .wrap(),
@@ -1557,13 +1641,13 @@ fn app_source_choice_section(
         {
             nexora.request_selected_source_confirmation(app, false);
         }
-        if state.origin == InstallOrigin::HubManaged {
+        if crate::app_sources::supports_source_choice(app) {
             if theme::button(
                 ui,
-                "Проверить remote HEAD выбранной ветки",
+                "Проверить обновление (remote HEAD выбранной ветки)",
                 theme::ButtonStyle::Outline,
                 !state.busy && !nexora.update_check.running,
-                270.0,
+                380.0,
             )
             .on_hover_text("Сначала запрашивает актуальный HEAD выбранной ветки на сервере (git ls-remote), а не из старого локального клона")
             .clicked()

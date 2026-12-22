@@ -224,7 +224,7 @@ impl GitSourceSelection {
         if self.is_custom {
             CUSTOM_SOURCE_LABEL.to_string()
         } else {
-            "Официальный Git-репозиторий (источник из каталога)".to_string()
+            format!("Официальный Git-репозиторий {}", self.repo_url)
         }
     }
 
@@ -233,9 +233,6 @@ impl GitSourceSelection {
     }
 
     pub(crate) fn card_channel_branch_text(&self) -> String {
-        if self.is_custom {
-            return CUSTOM_SOURCE_LABEL.to_string();
-        }
         format!("{} · {}", self.channel_name(), self.branch)
     }
 
@@ -479,15 +476,26 @@ pub(crate) fn update_available_for(remote_head: &str, local_sha: Option<&str>) -
 
 /// Проверка обновления для Git-сборки с выбранным источником/каналом: сначала читается текущий
 /// remote HEAD выбранного ref (`git ls-remote`), а не устаревший локальный клон.
-pub(crate) fn check_selected_source_update(
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedRemoteCheck {
+    pub(crate) app_name: String,
+    pub(crate) repo_url: String,
+    pub(crate) branch: String,
+    pub(crate) remote_sha: String,
+    pub(crate) local_sha: Option<String>,
+    pub(crate) update_available: bool,
+}
+
+pub(crate) fn check_selected_source_snapshot(
     app: &crate::AppEntry,
     paths: &crate::AppPaths,
-) -> Result<bool, String> {
+) -> Result<SelectedRemoteCheck, String> {
     guard_selected_source_app(app)?;
     let prefs = AppSourcePreferences::load_for_paths(paths);
     let selection = prefs.selection_for(app);
     let remote_sha = remote_head_sha(&selection.repo_url, &selection.branch)?;
     let checkout = selection.checkout_dir(paths, app);
+    let checkout_sha = local_head_sha(&checkout);
     let recorded_sha = prefs
         .installed
         .get(&app.name)
@@ -497,8 +505,22 @@ pub(crate) fn check_selected_source_update(
                 && crate::is_valid_commit_sha(&rec.commit_sha)
         })
         .map(|rec| rec.commit_sha.trim().to_ascii_lowercase());
-    let local_ref = recorded_sha.or_else(|| local_head_sha(&checkout));
-    Ok(update_available_for(&remote_sha, local_ref.as_deref()))
+    let local_ref = recorded_sha.or_else(|| checkout_sha.clone());
+    Ok(SelectedRemoteCheck {
+        app_name: app.name.clone(),
+        repo_url: selection.repo_url.clone(),
+        branch: selection.branch.clone(),
+        remote_sha: remote_sha.clone(),
+        local_sha: checkout_sha,
+        update_available: update_available_for(&remote_sha, local_ref.as_deref()),
+    })
+}
+
+pub(crate) fn check_selected_source_update(
+    app: &crate::AppEntry,
+    paths: &crate::AppPaths,
+) -> Result<bool, String> {
+    Ok(check_selected_source_snapshot(app, paths)?.update_available)
 }
 
 /// Чистая проверка Cargo metadata: существует пакет `package_name` И у ЭТОГО пакета есть
@@ -2424,6 +2446,55 @@ mod tests {
             .contains_key("preserved_note_from_old_version"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_labels_refs_and_plan_expose_selected_channel_full_ref_and_shas() {
+        let root = temp_root("labels_refs");
+        let paths = make_paths(&root);
+        let studio = studio_entry();
+        let prefs = AppSourcePreferences::default();
+        let sel_prev = prefs.selection_for(&studio);
+        assert_eq!(sel_prev.channel_name(), "Preview");
+        assert_eq!(sel_prev.branch, STUDIO_PREVIEW_BRANCH);
+        assert_eq!(
+            sel_prev.card_channel_branch_text(),
+            format!("Preview · {STUDIO_PREVIEW_BRANCH}")
+        );
+        assert!(sel_prev.source_label().contains(crate::STUDIO_REPO));
+        let sel_stable = GitSourceSelection {
+            repo_url: crate::STUDIO_REPO.to_string(),
+            branch: "main".to_string(),
+            channel: Some(crate::SourceChannel::Stable),
+            is_custom: false,
+        };
+        assert_eq!(sel_stable.card_channel_branch_text(), "Stable · main");
+        let sel_custom = GitSourceSelection {
+            repo_url: "https://example.invalid/u/r.git".to_string(),
+            branch: "my/feature-ref".to_string(),
+            channel: None,
+            is_custom: true,
+        };
+        assert_eq!(sel_custom.source_label(), CUSTOM_SOURCE_LABEL);
+        assert_eq!(sel_custom.channel_name(), CUSTOM_SOURCE_LABEL);
+        assert!(sel_custom
+            .card_channel_branch_text()
+            .contains("my/feature-ref"));
+
+        let plan = selected_channel_plan_text(
+            &studio,
+            &paths,
+            &prefs,
+            "0123456789abcdef0123456789abcdef01234567",
+            false,
+        );
+        assert!(plan.contains(crate::STUDIO_REPO), "{plan}");
+        assert!(plan.contains(STUDIO_PREVIEW_BRANCH), "{plan}");
+        assert!(
+            plan.contains("0123456789abcdef0123456789abcdef01234567"),
+            "{plan}"
+        );
+        assert!(plan.contains("HEAD"), "{plan}");
     }
 
     #[test]
