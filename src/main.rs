@@ -6496,18 +6496,12 @@ fn canonical_channel_summary(app: &AppEntry) -> String {
     "Проверенный канал: Stable".to_string()
 }
 
-// Модель текстовой карточки «Программ» (page 0): никаких картинок/значков на карточках.
-fn programs_card_shows_icon() -> bool {
-    false
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProgramsCardModel {
     title: String,
     status_text: String,
     source_text: String,
     description: String,
-    shows_image_icon: bool,
 }
 
 fn programs_card_model(app: &AppEntry, state: &AppState) -> ProgramsCardModel {
@@ -6525,7 +6519,6 @@ fn programs_card_model(app: &AppEntry, state: &AppState) -> ProgramsCardModel {
         status_text: installation_status_label(app, state.origin).to_string(),
         source_text: format!("Источник карточки: {}", catalog_source_kind_label(app)),
         description: description(&app.name).to_string(),
-        shows_image_icon: programs_card_shows_icon(),
     }
 }
 
@@ -8056,6 +8049,9 @@ struct Nexora {
     projects_tab: ui::ProjectsTab,
     apps_filter: ui::AppsFilter,
     apps_sort: ui::AppsSort,
+    selected_app: Option<String>,
+    app_icons: HashMap<String, Option<egui::TextureHandle>>,
+    app_version_cache: HashMap<String, String>,
     logs: HashMap<String, VecDeque<String>>,
     log_bytes: HashMap<String, usize>,
     pending_packages: HashSet<String>,
@@ -8148,6 +8144,9 @@ impl Nexora {
             projects_tab: ui::ProjectsTab::Files,
             apps_filter: ui::AppsFilter::All,
             apps_sort: ui::AppsSort::Name,
+            selected_app: None,
+            app_icons: HashMap::new(),
+            app_version_cache: HashMap::new(),
             logs: HashMap::new(),
             log_bytes: HashMap::new(),
             pending_packages: HashSet::new(),
@@ -8444,6 +8443,7 @@ impl eframe::App for Nexora {
                         }
                     }
                     self.states = states;
+                    self.app_version_cache.clear();
                 }
                 Event::UpdateCheckStarted { apps, total } => {
                     self.update_check = UpdateCheckUi {
@@ -8531,6 +8531,7 @@ impl eframe::App for Nexora {
                 }
                 Event::Finished(app, ok, status) => {
                     self.operations.finish(&app);
+                    self.app_version_cache.clear();
                     let state = self.states.entry(app.clone()).or_default();
                     state.busy = false;
                     state.progress = if ok { 1.0 } else { 0.0 };
@@ -12085,17 +12086,7 @@ mod tests {
             card_model.status_text, "Внешняя копия · источник не проверен",
             "статус текстовой карточки для External не говорит «Установлено»"
         );
-        assert!(
-            !card_model.shows_image_icon,
-            "карточки Программ — строго без иконок-картинок"
-        );
         for entry in &apps {
-            let m = super::programs_card_model(entry, &super::AppState::default());
-            assert!(
-                !m.shows_image_icon,
-                "ни одна из 16 карточек не рисует иконку: {}",
-                entry.name
-            );
             assert!(
                 super::installation_status_label(entry, InstallOrigin::HubManaged)
                     .contains("Установлено")
