@@ -9,14 +9,19 @@ on:
 jobs:
   test-and-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 1
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: short
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: actions/cache@v4
         with:
           path: |
@@ -25,28 +30,107 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ github.sha }}
           restore-keys: cargo-${{ runner.os }}-
-          save-always: true
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes pkg-config libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
-      - name: Run tests
+          sudo apt-get install --yes pkg-config desktop-file-utils libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Check Rust formatting
+        id: fmt
+        continue-on-error: true
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: Run cargo clippy
+        id: clippy
+        continue-on-error: true
         shell: bash
         run: |
           set +e
-          cargo test --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          result=${PIPESTATUS[0]}
+          cargo clippy --all-targets --message-format short --color never > "$RUNNER_TEMP/cargo-clippy.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-clippy.log"
           if [[ $result -ne 0 ]]; then
-            tail -n 50 "$RUNNER_TEMP/cargo-test.log" | while IFS= read -r line; do echo "::error::$line"; done
-            exit "$result"
+            CHECK_LABEL="cargo clippy" CHECK_LOG="$RUNNER_TEMP/cargo-clippy.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()
+          errs = [l for l in lines if ("error" in l.lower() or l.startswith("src/")) and "Compiling" not in l]
+          chosen = errs[-35:] if errs else lines[-30:]
+          text = "\n".join(chosen)[-3000:]
+          text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{text}")
+          PY
           fi
-      - name: Build release binary
+          exit "$result"
+      - name: Run tests
+        id: test
+        continue-on-error: true
         shell: bash
         run: |
           set +e
-          cargo build --release --message-format short --color never 2>&1 | tee "$RUNNER_TEMP/cargo-release.log"
-          result=${PIPESTATUS[0]}
+          cargo test --message-format short --color never > "$RUNNER_TEMP/cargo-test.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-test.log"
           if [[ $result -ne 0 ]]; then
-            tail -n 50 "$RUNNER_TEMP/cargo-release.log" | while IFS= read -r line; do echo "::error::$line"; done
-            exit "$result"
+            CHECK_LABEL="cargo test" CHECK_LOG="$RUNNER_TEMP/cargo-test.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()
+          lines = [l for l in lines if "Compiling" not in l]
+          text = "\n".join(lines[-35:])[-3000:]
+          text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{text}")
+          PY
+          fi
+          exit "$result"
+      - name: Build release binary
+        id: release
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          cargo build --release --message-format short --color never > "$RUNNER_TEMP/cargo-release.log" 2>&1
+          result=$?
+          cat "$RUNNER_TEMP/cargo-release.log"
+          if [[ $result -ne 0 ]]; then
+            CHECK_LABEL="cargo build --release" CHECK_LOG="$RUNNER_TEMP/cargo-release.log" python3 - <<'PY'
+          import os
+          label = os.environ["CHECK_LABEL"]
+          lines = open(os.environ["CHECK_LOG"], encoding="utf-8", errors="replace").read().splitlines()
+          lines = [l for l in lines if "Compiling" not in l]
+          text = "\n".join(lines[-30:])[-2800:]
+          text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error::{label} failed:%0A{text}")
+          PY
+          fi
+          exit "$result"
+      - name: Summarize verification outcomes
+        shell: bash
+        env:
+          FMT_OUTCOME: ${{ steps.fmt.outcome }}
+          CLIPPY_OUTCOME: ${{ steps.clippy.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+        run: |
+          TEST_RESULT_LINE="$(grep -E '^test result:' "$RUNNER_TEMP/cargo-test.log" | tail -n 1 || true)"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//%/%25}"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\r'/%0D}"
+          TEST_RESULT_LINE="${TEST_RESULT_LINE//$'\n'/%0A}"
+          SUMMARY_COUNTS="$(python3 - <<'PYCNT'
+          import re
+          text = open(__import__('os').environ['RUNNER_TEMP'] + '/cargo-test.log', encoding='utf-8', errors='replace').read()
+          p = sum(int(m.group(1)) for m in re.finditer(r'(?m)^test result:\s*ok\.\s*(\d+)\s+passed;', text))
+          f = sum(int(m.group(1)) for m in re.finditer(r'(?m)^test result:\s*\S+\.\s*\d+\s+passed;\s*(\d+)\s+failed;', text))
+          print(f"{p}:{f}")
+          PYCNT
+          )"
+          PASSED_SUM="${SUMMARY_COUNTS%%:*}"
+          FAILED_SUM="${SUMMARY_COUNTS##*:}"
+          echo "::notice title=Verification outcomes::fmt=$FMT_OUTCOME clippy=$CLIPPY_OUTCOME test=$TEST_OUTCOME release=$RELEASE_OUTCOME passed=$PASSED_SUM failed=$FAILED_SUM ($TEST_RESULT_LINE)"
+          printf '%s\n' '| Command | Outcome |' '| --- | --- |' >> "$GITHUB_STEP_SUMMARY"
+          printf '| cargo fmt --all -- --check | %s |\n' "$FMT_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          printf '| cargo clippy --all-targets | %s |\n' "$CLIPPY_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          printf '| cargo test | %s |\n' "$TEST_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          printf '| cargo build --release | %s |\n' "$RELEASE_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FMT_OUTCOME" != "success" || "$CLIPPY_OUTCOME" != "success" || "$TEST_OUTCOME" != "success" || "$RELEASE_OUTCOME" != "success" ]]; then
+            exit 1
           fi
