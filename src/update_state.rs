@@ -1730,10 +1730,24 @@ mod tests {
         assert_eq!(cancel_rec.status, STATUS_SKIPPED);
         assert!(!cancel_rec.update_available);
 
-        // Voice independent from Studio.
-        let voice_sel = prefs2.selection_for(&voice);
+        // Voice independent from Studio: даже при явно включённом у Studio Preview-канале
+        // Voice остаётся на своём main и не наследует ни ветку, ни репозиторий Studio.
+        AppSourcePreferences::set_choice_for_app(
+            &preferences_file(&paths.config),
+            &studio.name,
+            AppSourceChoice::Preview,
+        )
+        .unwrap();
+        let prefs_voice_check = AppSourcePreferences::load_for_paths(&paths);
+        let studio_prev_sel = prefs_voice_check.selection_for(&studio);
+        assert_eq!(
+            studio_prev_sel.branch,
+            crate::app_sources::STUDIO_PREVIEW_BRANCH
+        );
+        let voice_sel = prefs_voice_check.selection_for(&voice);
         assert_eq!(voice_sel.branch, crate::STUDIO_BRANCH);
-        assert_ne!(voice_sel.branch, sel.branch);
+        assert_ne!(voice_sel.branch, studio_prev_sel.branch);
+        assert_ne!(voice_sel.repo_url, studio_prev_sel.repo_url);
 
         // Custom choice on Studio keeps exact custom label and Custom forbidden on Grab/VLC (guard_selected_source_app).
         AppSourcePreferences::set_choice_for_app(

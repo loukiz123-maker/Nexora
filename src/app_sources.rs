@@ -2816,15 +2816,35 @@ mod tests {
             .card_channel_branch_text()
             .contains("my/feature-ref"));
 
-        let plan = selected_channel_plan_text(
+        let plan_stable = selected_channel_plan_text(
             &studio,
             &paths,
             &prefs,
             "0123456789abcdef0123456789abcdef01234567",
             false,
         );
+        assert!(plan_stable.contains(crate::STUDIO_REPO), "{plan_stable}");
+        assert!(plan_stable.contains("• Канал: Stable"), "{plan_stable}");
+        assert!(
+            plan_stable.contains(&format!("• Ветка / ref: {} ", crate::STUDIO_BRANCH)),
+            "{plan_stable}"
+        );
+        assert!(
+            !plan_stable.contains(STUDIO_PREVIEW_BRANCH),
+            "план Stable по умолчанию не должен содержать ветку Preview: {plan_stable}"
+        );
+
+        let plan = selected_channel_plan_text(
+            &studio,
+            &paths,
+            &preview_prefs,
+            "0123456789abcdef0123456789abcdef01234567",
+            false,
+        );
         assert!(plan.contains(crate::STUDIO_REPO), "{plan}");
+        assert!(plan.contains("• Канал: Preview"), "{plan}");
         assert!(plan.contains(STUDIO_PREVIEW_BRANCH), "{plan}");
+        assert!(plan.contains(STUDIO_PREVIEW_WARNING), "{plan}");
         assert!(
             plan.contains("0123456789abcdef0123456789abcdef01234567"),
             "{plan}"
