@@ -163,12 +163,12 @@ impl crate::Nexora {
                         .wrap(),
                     );
                     ui.add_space(4.0);
-                    let studio_def_branch = crate::app_sources::STUDIO_PREVIEW_BRANCH;
+                    let studio_def_branch = crate::STUDIO_BRANCH;
+                    let studio_preview_branch = crate::app_sources::STUDIO_PREVIEW_BRANCH;
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "По умолчанию сейчас: для NexoraStudio изначально предустановлен канал Preview (ветка {studio_def_branch}), а явный выбор Stable — ветка {}. Для NexoraVoice источник независим (стабильный канал — ветка {}), Voice НЕ наследует Preview или Custom выбор Studio. Остальные программы ставятся из официальных пакетов Flatpak, системных пакетов или файла релиза с закреплённой SHA-256 — пользовательский Git для них запрещён.",
-                                crate::STUDIO_BRANCH,
+                                "По умолчанию сейчас: для NexoraStudio предустановлен стабильный канал Stable (ветка {studio_def_branch}). Нестабильный Preview (ветка {studio_preview_branch}) или источник пользователя ставятся только после вашего явного выбора и подтверждения источника. Для NexoraVoice источник независим (стабильный канал — ветка {}), Voice НЕ наследует Preview или Custom выбор Studio. Остальные программы ставятся из официальных пакетов Flatpak, системных пакетов или файла релиза с закреплённой SHA-256 — пользовательский Git для них запрещён.",
                                 crate::STUDIO_BRANCH
                             ))
                             .size(12.0)

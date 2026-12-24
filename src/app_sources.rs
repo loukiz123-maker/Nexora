@@ -96,15 +96,16 @@ impl AppSourcePreferences {
         crate::atomic_write_text(path, &data)
     }
 
-    /// Migrates/initializes the stored file for this test build: Studio starts on the Preview preset
-    /// (persisted on disk), while every already-stored record for other cards and extra fields survive.
+    /// Migrates/initializes the stored file for Hub: Studio starts on the Stable preset (`main`)
+    /// when no choice was stored yet (persisted on disk); an explicit Preview/Custom choice,
+    /// every already-stored record for other cards and extra fields survive unchanged.
     pub(crate) fn initialize_defaults(path: &Path) -> Result<Self, String> {
         let mut prefs = Self::load(path);
         let mut changed = !path.is_file();
         if !prefs.entries.contains_key("NexoraStudio") {
             prefs
                 .entries
-                .insert("NexoraStudio".to_string(), AppSourceChoice::Preview);
+                .insert("NexoraStudio".to_string(), AppSourceChoice::Stable);
             changed = true;
         }
         if prefs.version != APP_SOURCE_PREFS_VERSION {
@@ -156,10 +157,10 @@ impl AppSourcePreferences {
         let stored = self.entries.get(&app.name);
         if supports_studio_presets(app) {
             return match stored {
-                Some(AppSourceChoice::Stable) => GitSourceSelection {
+                Some(AppSourceChoice::Preview) => GitSourceSelection {
                     repo_url: crate::STUDIO_REPO.to_string(),
-                    branch: crate::STUDIO_BRANCH.to_string(),
-                    channel: Some(crate::SourceChannel::Stable),
+                    branch: STUDIO_PREVIEW_BRANCH.to_string(),
+                    channel: Some(crate::SourceChannel::Preview),
                     is_custom: false,
                 },
                 Some(AppSourceChoice::Custom { repo_url, branch }) => GitSourceSelection {
@@ -168,11 +169,12 @@ impl AppSourcePreferences {
                     channel: None,
                     is_custom: true,
                 },
-                // Для этого тестового обновления предустановленный выбор Studio — Preview.
-                _ => GitSourceSelection {
+                // Предустановленный выбор Studio для релиза — стабильный Stable (`main`);
+                // Preview включается только явным выбором пользователя (`AppSourceChoice::Preview`).
+                Some(AppSourceChoice::Stable) | None => GitSourceSelection {
                     repo_url: crate::STUDIO_REPO.to_string(),
-                    branch: STUDIO_PREVIEW_BRANCH.to_string(),
-                    channel: Some(crate::SourceChannel::Preview),
+                    branch: crate::STUDIO_BRANCH.to_string(),
+                    channel: Some(crate::SourceChannel::Stable),
                     is_custom: false,
                 },
             };
@@ -2128,25 +2130,38 @@ mod tests {
         let studio = studio_entry();
         let prefs = AppSourcePreferences::default();
 
+        // По умолчанию Studio на Stable main и в канонической папке клона.
         let default_sel = prefs.selection_for(&studio);
         assert_eq!(default_sel.repo_url, crate::STUDIO_REPO);
-        assert_eq!(default_sel.branch, STUDIO_PREVIEW_BRANCH);
-        assert_eq!(default_sel.channel_name(), "Preview");
-        assert!(default_sel.is_preview_channel() && !default_sel.is_custom);
+        assert_eq!(default_sel.branch, "main");
+        assert_eq!(default_sel.channel_name(), "Stable");
+        assert!(!default_sel.is_preview_channel() && !default_sel.is_custom);
+        assert_eq!(
+            default_sel.checkout_dir(&paths, &studio),
+            paths.app(&studio)
+        );
 
+        // Явный Stable совпадает с дефолтом.
         let mut stable_prefs = prefs.clone();
         stable_prefs
             .entries
             .insert("NexoraStudio".into(), AppSourceChoice::Stable);
-        let stable_sel = stable_prefs.selection_for(&studio);
-        assert_eq!(stable_sel.repo_url, crate::STUDIO_REPO);
-        assert_eq!(stable_sel.branch, "main");
-        assert_eq!(stable_sel.channel_name(), "Stable");
+        assert_eq!(stable_prefs.selection_for(&studio), default_sel);
+
+        // Явный Preview выбирает точный Preview ref и отдельную папку клона (не трогая клон main).
+        let mut preview_prefs = prefs.clone();
+        preview_prefs
+            .entries
+            .insert("NexoraStudio".into(), AppSourceChoice::Preview);
+        let preview_sel = preview_prefs.selection_for(&studio);
+        assert_eq!(preview_sel.repo_url, crate::STUDIO_REPO);
+        assert_eq!(preview_sel.branch, STUDIO_PREVIEW_BRANCH);
+        assert_eq!(preview_sel.channel_name(), "Preview");
+        assert!(preview_sel.is_preview_channel() && !preview_sel.is_custom);
         assert_ne!(
-            stable_sel.checkout_dir(&paths, &studio),
+            preview_sel.checkout_dir(&paths, &studio),
             default_sel.checkout_dir(&paths, &studio)
         );
-        assert_eq!(stable_sel.checkout_dir(&paths, &studio), paths.app(&studio));
 
         let voice = catalog_entry("NexoraVoice");
         let studio_preview_in_voice_slot = AppSourcePreferences {
@@ -2671,7 +2686,7 @@ mod tests {
         fs::write(paths.config.join("apps.json"), "[{\"name\":\"CustomApp\"}]").unwrap();
 
         let init = AppSourcePreferences::initialize_defaults(&file)
-            .expect("инициализация переносит дефолт Preview для Studio и сохраняет остальное");
+            .expect("инициализация ставит дефолт Stable для Studio и сохраняет остальное");
         let v_sel = init.selection_for(&voice);
         assert_eq!(v_sel.repo_url, "https://example.invalid/voice-mine.git");
         assert_eq!(v_sel.branch, "voice-custom-branch");
@@ -2683,17 +2698,39 @@ mod tests {
         );
 
         let s_sel = init.selection_for(&studio);
-        assert_eq!(s_sel.branch, STUDIO_PREVIEW_BRANCH);
-        assert_eq!(s_sel.channel_name(), "Preview");
-
-        // «Перезапуск Hub» — загрузка с диска заново.
-        let reloaded = AppSourcePreferences::load(&file);
+        assert_eq!(s_sel.branch, crate::STUDIO_BRANCH);
+        assert_eq!(s_sel.channel_name(), "Stable");
         assert_eq!(
-            reloaded.selection_for(&studio).branch,
-            STUDIO_PREVIEW_BRANCH
+            init.entries.get("NexoraStudio"),
+            Some(&AppSourceChoice::Stable)
         );
 
-        // Переключение Studio в Stable main оставляет Voice без изменений.
+        // «Перезапуск Hub» — загрузка с диска заново оставляет Stable main.
+        let reloaded = AppSourcePreferences::load(&file);
+        assert_eq!(reloaded.selection_for(&studio).branch, crate::STUDIO_BRANCH);
+        assert_eq!(reloaded.selection_for(&studio).channel_name(), "Stable");
+
+        // Явный выбор Preview работает, переживает перезагрузку и не влияет на Voice и клон main.
+        AppSourcePreferences::set_choice_for_app(&file, &studio.name, AppSourceChoice::Preview)
+            .unwrap();
+        let after_preview = AppSourcePreferences::load(&file);
+        assert_eq!(
+            after_preview.selection_for(&studio).branch,
+            STUDIO_PREVIEW_BRANCH
+        );
+        assert_eq!(
+            after_preview.selection_for(&studio).channel_name(),
+            "Preview"
+        );
+        assert_ne!(
+            after_preview
+                .selection_for(&studio)
+                .checkout_dir(&paths, &studio),
+            s_sel.checkout_dir(&paths, &studio)
+        );
+        assert_eq!(after_preview.selection_for(&voice), v_sel);
+
+        // Возврат Studio в Stable main оставляет Voice без изменений.
         AppSourcePreferences::set_choice_for_app(&file, &studio.name, AppSourceChoice::Stable)
             .unwrap();
         let after_stable = AppSourcePreferences::load(&file);
@@ -2743,7 +2780,16 @@ mod tests {
         let paths = make_paths(&root);
         let studio = studio_entry();
         let prefs = AppSourcePreferences::default();
-        let sel_prev = prefs.selection_for(&studio);
+        let sel_def = prefs.selection_for(&studio);
+        assert_eq!(sel_def.channel_name(), "Stable");
+        assert_eq!(sel_def.branch, crate::STUDIO_BRANCH);
+        assert_eq!(sel_def.card_channel_branch_text(), "Stable · main");
+
+        let mut preview_prefs = prefs.clone();
+        preview_prefs
+            .entries
+            .insert(studio.name.clone(), AppSourceChoice::Preview);
+        let sel_prev = preview_prefs.selection_for(&studio);
         assert_eq!(sel_prev.channel_name(), "Preview");
         assert_eq!(sel_prev.branch, STUDIO_PREVIEW_BRANCH);
         assert_eq!(
@@ -2895,11 +2941,20 @@ mod batch_plan_and_installed_record_tests {
     fn batch_plan_rows_are_postrochno_exact_and_skip_non_updates_with_honest_reasons() {
         let root = temp_root("rows");
         let paths = make_paths(&root);
-        let prefs = AppSourcePreferences::default();
+        let default_prefs = AppSourcePreferences::default();
         let studio = cat_app("NexoraStudio");
         let voice = cat_app("NexoraVoice");
         let grab = cat_app("NexoraGrab");
         let obs = cat_app("OBS Studio");
+        assert_eq!(
+            default_prefs.selection_for(&studio).branch,
+            crate::STUDIO_BRANCH,
+            "по умолчанию Studio в плане обновлений на Stable main"
+        );
+        let mut prefs = default_prefs;
+        prefs
+            .entries
+            .insert(studio.name.clone(), AppSourceChoice::Preview);
 
         let sel_stable = GitSourceSelection {
             repo_url: crate::STUDIO_REPO.into(),

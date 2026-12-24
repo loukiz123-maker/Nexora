@@ -15147,7 +15147,7 @@ mod task_acceptance_tests {
     }
 
     #[test]
-    fn settings_card2_reflects_app_sources_and_stable_disables_studio_preview_immediately() {
+    fn settings_card2_studio_default_stable_explicit_preview_with_v6_warning_and_back_to_stable() {
         let hub = TmpHub::new("settings_card2");
         let (mut nex, jobs_rx) = Nexora::test_instance(hub.paths.clone());
 
@@ -15177,7 +15177,7 @@ mod task_acceptance_tests {
             prefs.save_to(&src_file).unwrap();
             assert_eq!(
                 prefs.entries.get("NexoraStudio"),
-                Some(&app_sources::AppSourceChoice::Preview)
+                Some(&app_sources::AppSourceChoice::Stable)
             );
         }
         {
@@ -15197,20 +15197,80 @@ mod task_acceptance_tests {
         let settings_json_before = fs::read(hub.paths.config.join("settings.json")).unwrap();
         let channel_prefs_before = fs::read(source_channel_prefs_file(&hub.paths.config)).unwrap();
 
-        // По умолчанию на вкладке Настроек Studio отображается реальный Preview из app-sources.json.
+        // По умолчанию на вкладке Настроек Studio отображается реальный Stable main из app-sources.json.
         let _ = draw_once(&mut nex, &ctx, 2000.0, 3200.0, Vec::new());
         let initial_items = draw_once(&mut nex, &ctx, 2000.0, 3200.0, Vec::new());
         let initial_texts = strings(&initial_items);
+        let default_stable_bullet = format!(
+            "• NexoraStudio: канал «Stable» · ветка/ref «{}»",
+            crate::STUDIO_BRANCH
+        );
+        assert!(
+            initial_texts
+                .iter()
+                .any(|t| t.starts_with(&default_stable_bullet)),
+            "Карточка 2 должна показывать дефолтный Stable Studio из app-sources.json; тексты: {initial_texts:?}"
+        );
+
+        // Осознанный клик пользователя по кнопке «Preview» в карточке настроек.
+        let _ = click_label(&mut nex, &ctx, 2000.0, 3200.0, "Preview");
+
+        let studio_for_preview = nex
+            .settings
+            .apps
+            .iter()
+            .find(|a| a.name == "NexoraStudio")
+            .unwrap()
+            .clone();
+        let sel_prev_now = nex.app_sources.selection_for(&studio_for_preview);
+        assert!(sel_prev_now.is_preview_channel() && !sel_prev_now.is_custom);
+        assert_eq!(sel_prev_now.branch, app_sources::STUDIO_PREVIEW_BRANCH);
+        assert_eq!(sel_prev_now.channel_name(), "Preview");
+
+        let saved_after_preview = AppSourcePreferences::load(&src_file);
+        assert_eq!(
+            saved_after_preview.entries.get("NexoraStudio"),
+            Some(&app_sources::AppSourceChoice::Preview)
+        );
+        assert_eq!(
+            saved_after_preview.entries.get("KeepOtherCard"),
+            Some(&app_sources::AppSourceChoice::Custom {
+                repo_url: "https://example.com/keep/repo.git".to_string(),
+                branch: "keep-branch".to_string(),
+            })
+        );
+        assert_eq!(
+            saved_after_preview
+                .installed
+                .get("NexoraStudio")
+                .map(|r| r.commit_sha.as_str()),
+            Some("f6".repeat(20).as_str())
+        );
+        assert_eq!(
+            saved_after_preview.extra.get("user_extra_field"),
+            Some(&serde_json::json!({"must_survive": true, "n": 42}))
+        );
+
+        let _ = draw_once(&mut nex, &ctx, 2000.0, 3200.0, Vec::new());
+        let prev_texts = strings(&draw_once(&mut nex, &ctx, 2000.0, 3200.0, Vec::new()));
         let studio_preview_bullet = format!(
             "• NexoraStudio: канал «Preview» · ветка/ref «{}»",
             app_sources::STUDIO_PREVIEW_BRANCH
         );
         assert!(
-            initial_texts.iter().any(|t| t.starts_with(&studio_preview_bullet)),
-            "Карточка 2 должна показывать реальный Preview Studio из app-sources.json; тексты: {initial_texts:?}"
+            prev_texts
+                .iter()
+                .any(|t| t.starts_with(&studio_preview_bullet)),
+            "Карточка 2 после клика должна сразу показывать Preview Studio; тексты: {prev_texts:?}"
+        );
+        let prev_joined = prev_texts.join("\n");
+        assert!(
+            prev_joined.contains(app_sources::studio_preview_warning())
+                && prev_joined.contains("формат проекта v6"),
+            "При включённом Preview в настройках должно быть видно предупреждение v6/v5: {prev_joined}"
         );
 
-        // Кликаем по реальной кнопке «Stable (main)» в карточке 2 «Настроек».
+        // Кликаем по реальной кнопке «Stable (main)» в карточке 2 «Настроек» — обратно к стабильному каналу.
         let stable_btn = format!("Stable ({})", crate::STUDIO_BRANCH);
         let _ = click_label(&mut nex, &ctx, 2000.0, 3200.0, &stable_btn);
 

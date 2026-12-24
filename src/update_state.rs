@@ -1628,7 +1628,11 @@ mod tests {
 
         // Local checkout at some HEAD must not trick classification into saying «Обновлено» without prefs.installed.
         let sel = prefs.selection_for(&studio);
-        assert_eq!(sel.branch, crate::app_sources::STUDIO_PREVIEW_BRANCH);
+        assert_eq!(
+            sel.branch,
+            crate::STUDIO_BRANCH,
+            "по умолчанию Studio проверяется на Stable main"
+        );
         let rec_unknown = classify_remote_check(
             &studio,
             &sel,
@@ -2207,9 +2211,22 @@ mod tests {
             },
         )
         .unwrap();
+        let prefs_default = crate::app_sources::AppSourcePreferences::load(&prefs_file);
+        assert_eq!(
+            prefs_default.selection_for(studio).branch,
+            crate::STUDIO_BRANCH,
+            "до явного выбора канала Studio на Stable main"
+        );
+        crate::app_sources::AppSourcePreferences::set_choice_for_app(
+            &prefs_file,
+            &studio.name,
+            crate::app_sources::AppSourceChoice::Preview,
+        )
+        .unwrap();
         let prefs = crate::app_sources::AppSourcePreferences::load(&prefs_file);
         let sel = prefs.selection_for(studio);
         assert_eq!(sel.branch, crate::app_sources::STUDIO_PREVIEW_BRANCH);
+        assert_eq!(sel.channel_name(), "Preview");
 
         let mut report = UpdateCheckReport::default();
         report.upsert(UpdateCheckRecord {
@@ -2244,6 +2261,10 @@ mod tests {
         )
         .unwrap();
         let prefs_stable = crate::app_sources::AppSourcePreferences::load(&prefs_file);
+        assert_eq!(
+            prefs_stable.selection_for(studio).branch,
+            crate::STUDIO_BRANCH
+        );
         assert_eq!(
             card_check_badge(studio, &paths, &prefs_stable, &report, false).0,
             STATUS_SKIPPED
